@@ -72,20 +72,29 @@ const CHAT_TOOLS = 'WebSearch,WebFetch';
  * Argumentos do Claude respondendo dentro do chat da Ohara (assunto que não é projeto): sem sessão salva,
  * sem skills, sem Chrome e sem pasta de projeto; só pesquisa e leitura de páginas na internet.
  */
-function buildChatArgs({ model, effort, systemPrompt }) {
-  return [
+// Pedido que exige ferramentas mas não é projeto (instalar algo, mexer em arquivos do PC, usar um site):
+// o Claude faz no próprio chat, com comandos e arquivos, sem abrir o Orca.
+const CHAT_AGENT_TOOLS = 'WebSearch,WebFetch,Bash,Read,Write,Edit,Glob,Grep';
+
+function buildChatArgs({ model, effort, systemPrompt, agent = false, chrome = false, permissionMode = 'auto' }) {
+  const tools = agent ? CHAT_AGENT_TOOLS : CHAT_TOOLS;
+  const args = [
     '-p',
     '--output-format', 'stream-json',
     '--verbose',
     '--include-partial-messages',
     '--model', model,
     '--effort', effort,
-    '--tools', CHAT_TOOLS,
-    '--allowedTools', CHAT_TOOLS,
+    '--tools', tools,
+    '--allowedTools', CHAT_TOOLS, // internet liberada; o resto passa pelo modo de permissão
     '--no-session-persistence',
     '--disable-slash-commands',
     '--append-system-prompt', systemPrompt,
   ];
+  // Com ferramentas de escrita, o modo de permissão dos Ajustes decide o que roda sem perguntar.
+  if (agent) args.push('--permission-mode', permissionMode);
+  if (agent && chrome) args.push('--chrome');
+  return args;
 }
 
 async function runClaude(o) {
@@ -187,4 +196,4 @@ async function runClaude(o) {
   };
 }
 
-module.exports = { runClaude, buildClaudeArgs, buildChatArgs, CHAT_TOOLS,claudeEnv, claudeConfigDir, friendlyError };
+module.exports = { runClaude, buildClaudeArgs, buildChatArgs, CHAT_TOOLS, CHAT_AGENT_TOOLS, claudeEnv, claudeConfigDir, friendlyError };

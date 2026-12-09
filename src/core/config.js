@@ -59,6 +59,9 @@ const DEFAULT_CONFIG = {
     // A Ohara-AI chama o Claude no próprio chat quando o modelo local não basta e o assunto não é projeto
     // (informação atual da internet, raciocínio difícil, texto formal longo). Gasta cota; projeto continua indo ao Orca.
     claudeChat: true,
+    // Sempre que o Claude é usado, ele avalia se a Ohara-AI daria conta sozinha; se uma mudança no código
+    // dela permitir, a Ohara se altera em segundo plano (testes + commit local, sem publicar).
+    autoLearn: true,
   },
 
   // Ferramentas locais → Documentos: pastas indexadas para a busca por significado (nada sai do PC).

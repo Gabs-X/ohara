@@ -6,7 +6,8 @@ const { route, classify, findProject, learnPreferences, normalize } = require('.
 const os = require('os');
 const { chatLocal, decideLocal, briefLocal } = require('./local-chat');
 const { BRIEF_PROMPT, parseBrief, briefInput } = require('./brief');
-const { runClaude, buildChatArgs } = require('./providers/claude');
+const { runClaude, buildChatArgs, buildClaudeArgs } = require('./providers/claude');
+const { execFile } = require('child_process');
 const { anonymize, deanonymize } = require('./local-tools');
 const { sendToOrca } = require('../integrations/orca');
 const path = require('path');
@@ -60,6 +61,44 @@ const CLAUDE_CHAT_NOTE = [
   'Se o pedido for sobre um projeto, código ou arquivos, não tente fazer: diga em uma frase que isso fica com o Claude no Orca e que basta ele pedir "manda pro Claude".',
   'Se não souber ou não tiver certeza, diga isso em vez de inventar.',
 ].join('\n');
+
+// O Claude chamado para FAZER algo que não é projeto (instalar, mexer em arquivos do PC, usar um site):
+// faz aqui no chat, sem o Orca.
+const CLAUDE_AGENT_NOTE = (config) => [
+  'Você é a Ohara, assistente pessoal do Gabriel, rodando no PC dele (Windows 11). Ele pediu algo que precisa de ferramentas, mas que não é um projeto de código: faça aqui mesmo, no chat da Ohara.',
+  'Responda sempre em português do Brasil, de forma direta e assertiva, com bom humor leve quando couber (no máximo uma brincadeira). Não faça referências a One Piece nem a animes.',
+  'Para ações no Windows use o PowerShell pela ferramenta Bash (ex.: powershell -NoProfile -Command "Start-Process ..."; winget para instalar programas).',
+  `Os repositórios ficam em ${config.workspaceRoot}, mas não altere código de projetos: se o pedido virar mudança em um projeto, diga em uma frase que isso fica com o Claude no Orca e que basta ele pedir "manda pro Claude no Orca".`,
+  'Antes de qualquer ação destrutiva ou difícil de desfazer (apagar arquivos, desinstalar, formatar, mudar configurações do sistema), pare e peça confirmação explícita na resposta em vez de executar.',
+  'Fazer o que ele pediu diretamente (abrir algo, instalar o que ele pediu, pesquisar, preencher um site) não precisa de confirmação: faça.',
+  'Ao terminar, diga em uma ou duas frases o que foi feito.',
+].join('\n');
+
+// Sempre que o Claude é usado, ele avalia se a Ohara-AI (modelo local) poderia ter feito sozinha.
+// Se uma mudança no código da Ohara permitir isso, ele marca e a Ohara se altera em segundo plano.
+const LEARN_NOTE = (config) => [
+  'Depois de atender, avalie com honestidade: a Ohara-AI (o modelo local dela, um qwen2.5:14b no Ollama) poderia ter resolvido este pedido sozinha, sem você?',
+  'Ela já conversa, lê informações do PC (disco, memória, processos, programas, rede, pastas), faz ações no PC (volume, print, abrir/fechar programas, arquivos, lembretes) e ações rápidas (abrir app ou site, pesquisar no Google).',
+  `O código dela fica em ${config.selfRepo}: ferramentas de leitura em src/core/pc-tools.js, ações no PC em src/core/pc-actions.js, ações rápidas em src/core/quick-actions.js, roteamento em src/core/router.js e src/core/orchestrator.js, prompts do modelo local em src/core/local-chat.js.`,
+  'Se uma mudança concreta nesse código fizesse a Ohara-AI resolver sozinha da próxima vez (uma ferramenta nova, uma ação nova, um ajuste no roteamento ou no prompt), coloque no fim da resposta exatamente uma linha:',
+  '[[aprendizado: a mudança no código da Ohara, em uma frase objetiva]]',
+  'Não coloque a linha quando o pedido realmente precisa do Claude (informação atual da internet, raciocínio difícil, texto longo e caprichado, navegação em sites) ou quando a mudança seria vaga. Essa linha não aparece para ele.',
+].join('\n');
+const LEARN_RE = /\n?\[\[aprendizado:\s*([^\]]+?)\s*\]\]\s*/i;
+
+function learnPrompt(desc, request, answer) {
+  return [
+    'Você é o Claude melhorando a Ohara, a assistente pessoal do Gabriel (você está no repositório dela).',
+    `Agora há pouco a Ohara-AI (modelo local) precisou chamar o Claude para atender: "${clip(request, 600)}".`,
+    answer ? `O que o Claude respondeu/fez: ${clip(answer, 1200)}` : '',
+    `Ao avaliar, ele concluiu que a Ohara-AI poderia fazer isso sozinha com esta mudança: ${desc}.`,
+    'Implemente essa mudança para que, da próxima vez, a própria Ohara-AI resolva sem chamar o Claude:',
+    'leia os arquivos relacionados antes, siga o padrão do projeto, faça a mudança mínima e completa, escreva ou ajuste testes em test/ e rode `npm test` até passar.',
+    'Se ao investigar perceber que a mudança não faz sentido ou já existe, não altere nada e explique em uma frase.',
+    'Faça commit local com uma mensagem em português descrevendo a mudança (sem linha de coautoria). Não dê push, não gere instalador e não publique nada.',
+    'No fim, diga em uma ou duas frases o que mudou.',
+  ].filter(Boolean).join('\n');
+}
 
 // Uso do Claude (0 a 1) na janela mais cheia.
 const claudeUtil = (l) => (l ? Math.max(l.fiveHour ?? 0, l.weekly ?? 0) : 0);
@@ -152,13 +191,21 @@ function briefText(b) {
   ].filter(Boolean).join('\n');
 }
 
+// Repositório sem alterações pendentes (ninguém mexendo nele agora).
+function gitClean(dir) {
+  return new Promise((resolve) => {
+    execFile('git', ['status', '--porcelain'], { cwd: dir, windowsHide: true, timeout: 15_000 }, (err, out) => resolve(!err && !String(out).trim()));
+  });
+}
+
 function clip(text, max) {
   const s = String(text || '');
   return s.length > max ? `${s.slice(0, max)}…` : s;
 }
 
 class Orchestrator {
-  constructor({ chatsStore, prefsStore, usage, getConfig, emit, whatsapp = null, whatsappWeb = null, openExternal = null, ensureChrome = null, notify = null, actionCtx = null }) {
+  constructor({ chatsStore, prefsStore, usage, getConfig, emit, whatsapp = null, whatsappWeb = null, openExternal = null, ensureChrome = null, notify = null, actionCtx = null, repoClean = null }) {
+    this.repoClean = repoClean || gitClean; // o autoaprendizado só mexe no repositório da Ohara se ele estiver limpo
     this.notify = notify; // notificação do Windows (lembretes da Ohara-AI)
     this.actionCtxOverride = actionCtx; // testes: troca PowerShell e programas das ações no PC
     this.openExternal = openExternal; // abre URLs/URIs (shell.openExternal); habilita as ações locais
@@ -308,10 +355,44 @@ class Orchestrator {
     // Pergunta ("tem como...?", "dá pra...?") não é ordem: quem decide é a Ohara-AI, não o verbo solto.
     const question = QUESTION_RE.test(normalize(text));
     const toAgent = !pcInfo && ((AGENT_CATEGORIES.has(base.category) && ((ACTION_RE.test(normalize(text)) && !question) || continued)) || (config.claude?.chrome !== false && needsBrowser(text)));
-    const reasons = [...(base.reasons || []), toAgent ? 'exige ferramentas: o Claude assume no Orca' : pcAction ? 'ação no PC: a Ohara-AI faz sozinha (o arriscado pede confirmação)' : pcInfo ? 'consulta do PC: a Ohara-AI lê sozinha' : 'conversa: modelo local'];
-    return toAgent
-      ? { ...base, provider: 'orca', model: 'Claude no Orca', tier: undefined, effort: undefined, reasons }
-      : { ...base, provider: 'ollama', model: config.ollama?.model || 'local', tier: undefined, effort: undefined, reasons };
+    // O Orca só abre quando o pedido envolve um projeto; o resto o Claude faz no próprio chat.
+    const project = toAgent && this.#involvesProject(chat, base, text, null);
+    const reasons = [
+      ...(base.reasons || []),
+      toAgent
+        ? project ? 'exige ferramentas e envolve projeto: o Claude assume no Orca' : 'exige ferramentas, mas não é projeto: o Claude faz aqui no chat'
+        : pcAction ? 'ação no PC: a Ohara-AI faz sozinha (o arriscado pede confirmação)' : pcInfo ? 'consulta do PC: a Ohara-AI lê sozinha' : 'conversa: modelo local',
+    ];
+    if (toAgent && project) return { ...base, provider: 'orca', model: 'Claude no Orca', tier: undefined, effort: undefined, reasons };
+    if (toAgent) return { ...base, ...this.#chatAgent(config), reasons };
+    return { ...base, provider: 'ollama', model: config.ollama?.model || 'local', tier: undefined, effort: undefined, reasons };
+  }
+
+  // Claude fazendo a tarefa no próprio chat (com comandos, arquivos e Chrome), sem abrir o Orca.
+  #chatAgent(config) {
+    return { provider: 'claude', model: config.claude.models.equilibrado, tier: 'equilibrado', effort: 'medium', agent: true };
+  }
+
+  // O pedido envolve um projeto? Projeto citado, pedido de código, "abre o Orca", conversa já ligada
+  // a um projeto (aberto no Orca ou pasta da conversa dentro de um repositório).
+  #involvesProject(chat, base, text, handoff) {
+    if (base?.project) return true;
+    if (base?.category === 'codigo' || base?.category === 'codigo_complexo') return true;
+    const plain = normalize(text);
+    if (/\b(orca|repositorio|repo)\b/.test(plain)) return true;
+    if (!chat) return false;
+    if (this.#projectFromChat(chat, handoff)) return true;
+    return this.#isProjectDir(chat.cwd);
+  }
+
+  #isProjectDir(dir) {
+    const config = this.getConfig();
+    if (!dir || !fs.existsSync(dir)) return false;
+    const d = path.resolve(dir).toLowerCase();
+    if (config.defaultCwd && d === path.resolve(config.defaultCwd).toLowerCase()) return false;
+    const root = config.workspaceRoot ? path.resolve(config.workspaceRoot).toLowerCase() : null;
+    if (root && d !== root && d.startsWith(root + path.sep)) return true;
+    return fs.existsSync(path.join(dir, '.git'));
   }
 
   preview(prompt, { hasImage, override, chatId }) {
@@ -387,9 +468,18 @@ class Orchestrator {
       // Limite curto: com o Ollama lento ou travado, o pedido ficava até 3 min invisível e sem como cancelar.
       const verdict = skip ? null : await decideLocal({ config, history: chat.messages, text, signal: AbortSignal.timeout(15_000) }).catch(() => null);
       if (explicit || verdict?.acao === 'claude') {
-        handoff = { task: verdict?.tarefa || '' };
-        Object.assign(decision, { provider: 'orca', model: 'Claude no Orca', tier: undefined, effort: undefined });
-        decision.reasons = [...(decision.reasons || []), explicit ? 'pediu para mandar ao Claude' : 'a Ohara-AI leu a conversa: é tarefa para o Claude'];
+        const h = { task: verdict?.tarefa || '' };
+        const why = explicit ? 'pediu para mandar ao Claude' : 'a Ohara-AI leu a conversa: é tarefa para o Claude';
+        if (this.#involvesProject(chat, decision, `${text} ${h.task}`, h)) {
+          handoff = h;
+          Object.assign(decision, { provider: 'orca', model: 'Claude no Orca', tier: undefined, effort: undefined });
+          decision.reasons = [...(decision.reasons || []), why];
+        } else {
+          // Não é projeto: o Claude faz aqui no chat, sem abrir o Orca.
+          Object.assign(decision, this.#chatAgent(config));
+          decision.reasons = [...(decision.reasons || []), `${why}; não é projeto, então ele faz aqui no chat`];
+          if (h.task) decision.task = h.task;
+        }
       } else if (verdict?.acao === 'claude_chat') {
         // Não é projeto, mas o modelo local não dá conta: o Claude responde aqui mesmo, se houver cota.
         const why = this.#claudeChatBlocked(config);
@@ -402,7 +492,7 @@ class Orchestrator {
         }
       }
     }
-    if (source === 'voice' && decision.provider === 'claude' && VOICE_FAST.has(decision.category) && (!override || override === 'auto')) {
+    if (source === 'voice' && decision.provider === 'claude' && !decision.agent && VOICE_FAST.has(decision.category) && (!override || override === 'auto')) {
       Object.assign(decision, { tier: 'rapido', model: config.claude.models.rapido, effort: 'low' });
       decision.reasons = [...(decision.reasons || []), 'conversa por voz: modelo rápido'];
     }
@@ -550,6 +640,9 @@ class Orchestrator {
     chat.updatedAt = Date.now();
     this.chats.save();
 
+    // Precisou do Claude e dava para a Ohara-AI fazer sozinha com um ajuste no código: ela se ajusta em segundo plano.
+    if (result.learn && assistant.provider === 'claude') this.#learn(chat, assistant, result.learn);
+
     // Contabilidade de uso é secundária: uma falha aqui não pode impedir o "chat:done" (a tela ficaria presa em "rodando").
     try {
       // O modelo local e o Orca não consomem a cota do Claude/Codex.
@@ -603,6 +696,7 @@ class Orchestrator {
   // O Claude responde no próprio chat: recebe a conversa como contexto, só tem internet e não salva sessão.
   async #claudeInChat({ chat, config, text, userIndex, decision, signal, onEvent, source }) {
     let prompt = `${this.#handoff(chat, 'claude', { upTo: userIndex, fresh: true })}${text}`;
+    if (decision.agent && decision.task) prompt += `\n\n[Tarefa, resumida pela Ohara a partir da conversa: ${decision.task}]`;
     // Privacidade ligada: CPF, nomes etc. viram marcadores antes de sair do PC. A resposta só aparece
     // no fim, já com os nomes de volta (em pedaços ela mostraria os marcadores).
     const priv = config.privacy || {};
@@ -619,12 +713,34 @@ class Orchestrator {
       prompt = a.text;
       map = Object.keys(a.map || {}).length ? a.map : null;
     }
-    const systemPrompt = [CLAUDE_CHAT_NOTE, source === 'voice' ? VOICE_NOTE : ''].filter(Boolean).join('\n\n');
-    onEvent({ kind: 'tool', text: `Ohara-AI chamou o Claude (${decision.model})` });
+    const agent = !!decision.agent;
+    // Pedido de navegador: abre o Chrome antes (a extensão Claude in Chrome precisa dele aberto).
+    let browserNote = '';
+    const chrome = agent && config.claude?.chrome !== false && wantsBrowser(text);
+    if (chrome) {
+      let issue = null;
+      if (this.ensureChrome) {
+        const c = await this.ensureChrome().catch((err) => ({ running: false, error: err.message }));
+        if (c?.started && c.running) onEvent({ kind: 'tool', text: 'Chrome: aberto para a extensão Claude conectar' });
+        if (!c?.running) issue = `não consegui abrir (${c?.error || 'erro desconhecido'})`;
+        else if (c.bridge === false) issue = c.error || 'a extensão Claude in Chrome não está registrada';
+        if (issue) onEvent({ kind: 'tool', text: `Chrome: ${issue}` });
+      }
+      browserNote = [chromeNote(findChrome()), issue ? chromeIssueNote(issue) : ''].filter(Boolean).join('\n');
+    }
+    const learn = this.#canLearn(config);
+    const systemPrompt = [
+      agent ? CLAUDE_AGENT_NOTE(config) : CLAUDE_CHAT_NOTE,
+      browserNote,
+      learn ? LEARN_NOTE(config) : '',
+      source === 'voice' ? VOICE_NOTE : '',
+    ].filter(Boolean).join('\n\n');
+    onEvent({ kind: 'tool', text: agent ? `Claude fazendo aqui no chat, sem abrir o Orca (${decision.model})` : `Ohara-AI chamou o Claude (${decision.model})` });
+    const home = config.defaultCwd && fs.existsSync(config.defaultCwd) ? config.defaultCwd : os.homedir();
     const r = await runClaude({
       config,
-      args: buildChatArgs({ model: decision.model, effort: decision.effort || 'medium', systemPrompt }),
-      cwd: os.tmpdir(),
+      args: buildChatArgs({ model: decision.model, effort: decision.effort || 'medium', systemPrompt, agent, chrome, permissionMode: config.claude.permissionMode }),
+      cwd: agent ? home : os.tmpdir(),
       prompt,
       signal,
       onEvent: (ev) => {
@@ -647,7 +763,72 @@ class Orchestrator {
       r.text = deanonymize(r.text, map);
       onEvent({ kind: 'delta', text: r.text });
     }
+    // O Claude achou uma mudança no código da Ohara que faria a Ohara-AI resolver sozinha: ela se altera.
+    const lesson = r.text.match(LEARN_RE);
+    if (lesson) {
+      r.text = r.text.replace(LEARN_RE, '\n').trim();
+      if (learn) r.learn = { desc: lesson[1], request: text };
+    }
     return r;
+  }
+
+  // ---------- Autoaprendizado: o que precisou do Claude vira capacidade da Ohara-AI ----------
+
+  #canLearn(config) {
+    return config.ollama?.autoLearn !== false && !!config.selfRepo && !config.privacy?.anonymizeCloud;
+  }
+
+  /**
+   * Ajusta o código da Ohara em segundo plano (Claude no repositório dela, com testes e commit local).
+   * Um por vez; não repete o mesmo aprendizado; com o repositório sujo (alguém mexendo nele) só registra.
+   */
+  #learn(chat, assistant, { desc, request }) {
+    const config = this.getConfig();
+    const key = normalize(desc).trim();
+    const list = this.prefs?.data ? (this.prefs.data.learned ||= []) : [];
+    if (list.some((l) => l.key === key && l.status !== 'erro')) return null;
+    const item = { key, desc, request: clip(request, 300), status: 'na fila', at: Date.now() };
+    list.push(item);
+    if (list.length > 100) list.splice(0, list.length - 100);
+    assistant.selfLearn = { desc, status: 'na fila' };
+    const update = (status, extra = {}) => {
+      Object.assign(item, { status, ...extra });
+      Object.assign(assistant.selfLearn, { status, ...extra });
+      try {
+        this.prefs?.save();
+        this.chats.save();
+      } catch {}
+      this.emit('chat:message', { chatId: chat.id, message: assistant });
+    };
+    const run = async () => {
+      // Só a cota conta aqui (o Claude no chat desligado não impede a Ohara de se melhorar).
+      const why = this.#claudeChatBlocked({ ...config, ollama: { ...config.ollama, claudeChat: true } });
+      if (why) return update('adiado', { note: why });
+      if (!(await this.repoClean(config.selfRepo).catch(() => false))) {
+        return update('adiado', { note: 'o repositório da Ohara tem alterações em andamento' });
+      }
+      update('aprendendo');
+      const r = await runClaude({
+        config,
+        args: buildClaudeArgs({
+          config,
+          model: config.claude.models.equilibrado,
+          effort: 'high',
+          systemPrompt: 'Você está melhorando o próprio código da Ohara. Responda em português do Brasil.',
+        }),
+        cwd: config.selfRepo,
+        prompt: learnPrompt(desc, request, assistant.text),
+        onEvent: () => {},
+      });
+      try {
+        this.usage.record('claude', r.model, r.tokens, 'chat');
+      } catch {}
+      if (r.error) return update('erro', { note: clip(r.error, 200) });
+      update('aprendido', { note: clip(r.text, 400) });
+      this.notify?.('A Ohara aprendeu algo novo', `${clip(desc, 120)} (vale a partir da próxima versão instalada)`);
+    };
+    this.learnQueue = (this.learnQueue || Promise.resolve()).then(run).catch((err) => update('erro', { note: clip(err.message, 200) }));
+    return this.learnQueue;
   }
 
   // Abre o Orca no projeto, na branch da tarefa, com o Claude já recebendo o pedido e o contexto.

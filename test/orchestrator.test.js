@@ -241,10 +241,12 @@ test('pedido de navegador abre o Chrome antes e o prompt do Claude ensina a reco
   const opened = [];
   const { o } = setup({ ensureChrome: async () => { opened.push(1); return { running: true, started: true }; } });
   const chat = o.create(WORK);
-  const msg = await sendOrca(o, chat.id, 'preenche o projeto no meu perfil do LinkedIn', 'chrome');
-  assert.equal(opened.length, 1, 'abriu o Chrome antes do Orca');
-  assert.equal(msg.provider, 'orca');
-  assert.match(orcaCalls[0].prompt, /Claude in Chrome/);
+  const msg = await o.send(chat.id, { text: 'preenche o projeto no meu perfil do LinkedIn', runId: 'chrome' });
+  assert.equal(opened.length, 1, 'abriu o Chrome antes do Claude');
+  assert.equal(msg.provider, 'claude', 'site não é projeto: o Claude faz no chat, sem o Orca');
+  assert.equal(orcaCalls.length, 0);
+  assert.ok(claudeCalls[0].args.includes('--chrome'));
+  assert.match(claudeCalls[0].args[claudeCalls[0].args.indexOf('--append-system-prompt') + 1], /Claude in Chrome/);
   assert.ok(msg.tools.some((t) => /Chrome: aberto/.test(t)));
 });
 
@@ -317,7 +319,7 @@ test('continuar no console aberto não pergunta a conta de novo', async () => {
   assert.match(again.text, /já está trabalhando/);
 });
 
-test('"encaminhe ao Claude" vai para o Orca mesmo sem verbo de código, com a tarefa lida da conversa', async () => {
+test('"encaminhe ao Claude" sem projeto: o Claude faz aqui no chat, com a tarefa lida da conversa, sem abrir o Orca', async () => {
   const { o } = setup();
   const chat = o.create(WORK);
   const p1 = o.send(chat.id, { text: 'ando pensando em mudar uns critérios', runId: 'e1' });
@@ -325,23 +327,45 @@ test('"encaminhe ao Claude" vai para o Orca mesmo sem verbo de código, com a ta
   localCalls[0].finish();
   await p1;
   verdict = { acao: 'conversar', tarefa: 'Ajustar a rotina de vagas para aceitar vagas com até 2 lacunas obrigatórias' };
-  const msg = await sendOrca(o, chat.id, 'encaminhe ao Claude', 'e2');
-  assert.equal(msg.provider, 'orca');
-  assert.equal(orcaCalls.length, 1);
-  assert.match(orcaCalls[0].prompt, /até 2 lacunas obrigatórias/);
-  assert.match(orcaCalls[0].request, /rotina de vagas/, 'o nome do console sai da tarefa, não de "encaminhe"');
+  const msg = await o.send(chat.id, { text: 'encaminhe ao Claude', runId: 'e2' });
+  assert.equal(msg.provider, 'claude');
+  assert.equal(orcaCalls.length, 0);
+  assert.match(claudeCalls[0].prompt, /até 2 lacunas obrigatórias/);
   assert.equal(localCalls.length, 1, 'não chamou o modelo local para responder');
+  assert.ok(msg.route.reasons.some((r) => /não é projeto/.test(r)));
 });
 
-test('"pode seguir" depois de combinar uma tarefa: a Ohara-AI decide e abre o Orca', async () => {
+test('"encaminhe ao Claude" com projeto citado continua abrindo o Orca', async () => {
+  const { o } = setup();
+  const chat = o.create(WORK);
+  verdict = { acao: 'conversar', tarefa: 'Ajustar a tela de ajustes da ohara' };
+  const msg = await sendOrca(o, chat.id, 'encaminhe ao Claude', 'e3');
+  assert.equal(msg.provider, 'orca');
+  assert.match(orcaCalls[0].request, /tela de ajustes/, 'o nome do console sai da tarefa, não de "encaminhe"');
+});
+
+test('"pode seguir" numa tarefa que não é projeto: o Claude faz no chat, com ferramentas', async () => {
   const { o } = setup();
   const chat = o.create(WORK);
   verdict = { acao: 'claude', tarefa: 'Expandir a busca de vagas e coletar mais vagas por rodada' };
-  const msg = await sendOrca(o, chat.id, 'pode seguir', 'g1');
-  assert.equal(msg.provider, 'orca');
-  assert.match(orcaCalls[0].prompt, /Expandir a busca de vagas/);
-  assert.match(orcaCalls[0].prompt, /Última mensagem dele: pode seguir/);
+  const msg = await o.send(chat.id, { text: 'pode seguir', runId: 'g1' });
+  assert.equal(msg.provider, 'claude');
+  assert.equal(orcaCalls.length, 0);
+  assert.match(claudeCalls[0].prompt, /Expandir a busca de vagas/);
+  const args = claudeCalls[0].args;
+  assert.match(args[args.indexOf('--tools') + 1], /Bash/, 'com comandos, para fazer de verdade');
+  assert.equal(args[args.indexOf('--permission-mode') + 1], DEFAULT_CONFIG.claude.permissionMode);
+  assert.equal(claudeCalls[0].cwd, DEFAULT_CONFIG.defaultCwd);
   assert.equal(localCalls.length, 0);
+});
+
+test('"pode seguir" depois de combinar uma tarefa de projeto: abre o Orca', async () => {
+  const { o } = setup();
+  const chat = o.create(WORK);
+  verdict = { acao: 'claude', tarefa: 'Corrigir o botão de salvar na ohara' };
+  const msg = await sendOrca(o, chat.id, 'pode seguir', 'g2');
+  assert.equal(msg.provider, 'orca');
+  assert.match(orcaCalls[0].prompt, /Última mensagem dele: pode seguir/);
 });
 
 test('"pode seguir" sem citar o projeto abre o Orca no projeto citado na tarefa resumida', async () => {
@@ -410,12 +434,14 @@ test('consulta do PC (armazenamento, navegadores) fica com a Ohara-AI, sem pergu
   }
 });
 
-test('usar um site no navegador continua indo para o Claude', async () => {
+test('usar um site no navegador vai para o Claude no próprio chat (não é projeto: sem Orca)', async () => {
   const { o } = setup();
   const chat = o.create(WORK);
-  const q = await o.send(chat.id, { text: 'abre o linkedin no chrome e procura vagas', runId: 'pc2' });
-  assert.match(q.text, /ImLaw/);
+  const msg = await o.send(chat.id, { text: 'abre o linkedin no chrome e procura vagas', runId: 'pc2' });
+  assert.equal(msg.provider, 'claude');
+  assert.equal(orcaCalls.length, 0);
   assert.equal(localCalls.length, 0);
+  assert.ok(claudeCalls[0].args.includes('--chrome'));
 });
 
 test('Ohara-AI chama o Claude no chat quando o modelo local não basta (sem projeto, sem Orca)', async () => {
@@ -674,4 +700,72 @@ test('mensagem comum com uma ação pendente segue para a IA normalmente', async
   assert.equal(localCalls.length, 2);
   localCalls[1].finish();
   await p;
+});
+
+// ---- Autoaprendizado: o que precisou do Claude vira capacidade da Ohara-AI ----
+
+test('pedido de comando sem projeto ("instala o VLC") é feito pelo Claude no chat, sem Orca', async () => {
+  const { o } = setup();
+  const chat = o.create(WORK);
+  const msg = await o.send(chat.id, { text: 'instala o VLC pra mim', runId: 'ag1' });
+  assert.equal(msg.provider, 'claude');
+  assert.equal(orcaCalls.length, 0);
+  assert.match(claudeCalls[0].args[claudeCalls[0].args.indexOf('--tools') + 1], /Bash/);
+});
+
+test('sempre que usa o Claude, ele avalia se a Ohara-AI daria conta; com [[aprendizado]] a Ohara se altera sozinha', async () => {
+  const notes = [];
+  const { o } = setup({ repoClean: async () => true, notify: (t, b) => notes.push([t, b]) });
+  const chat = o.create(WORK);
+  verdict = { acao: 'claude_chat', tarefa: '', motivo: 'não sei' };
+  claudeAnswer = 'Seu IP local é 192.168.0.10.\n[[aprendizado: criar ferramenta de leitura do IP local em pc-tools]]';
+  const msg = await o.send(chat.id, { text: 'quanto rende a poupança hoje?', runId: 'l1' });
+  const sys = claudeCalls[0].args[claudeCalls[0].args.indexOf('--append-system-prompt') + 1];
+  assert.match(sys, /poderia ter resolvido este pedido sozinha/);
+  assert.equal(msg.text, 'Seu IP local é 192.168.0.10.', 'a marcação não aparece');
+  await o.learnQueue;
+  assert.equal(claudeCalls.length, 2, 'segunda chamada: o Claude ajustando o código da Ohara');
+  assert.equal(claudeCalls[1].cwd, DEFAULT_CONFIG.selfRepo);
+  assert.match(claudeCalls[1].prompt, /criar ferramenta de leitura do IP local/);
+  assert.match(claudeCalls[1].prompt, /quanto rende a poupança hoje\?/);
+  assert.match(claudeCalls[1].prompt, /npm test/);
+  assert.match(claudeCalls[1].prompt, /Não dê push/);
+  assert.equal(msg.selfLearn.status, 'aprendido');
+  assert.equal(notes.length, 1);
+
+  // O mesmo aprendizado não roda de novo.
+  await o.send(chat.id, { text: 'e o CDB?', runId: 'l2' });
+  await o.learnQueue;
+  assert.equal(claudeCalls.length, 3);
+});
+
+test('aprendizado com o repositório da Ohara sujo fica adiado, sem mexer em nada', async () => {
+  const { o } = setup({ repoClean: async () => false });
+  const chat = o.create(WORK);
+  verdict = { acao: 'claude_chat', tarefa: '', motivo: 'x' };
+  claudeAnswer = 'Feito.\n[[aprendizado: ação de esvaziar a lixeira em pc-actions]]';
+  const msg = await o.send(chat.id, { text: 'resume a lei do inquilinato', runId: 'l3' });
+  await o.learnQueue;
+  assert.equal(claudeCalls.length, 1);
+  assert.equal(msg.selfLearn.status, 'adiado');
+});
+
+test('sem [[aprendizado]] (precisava mesmo do Claude) ou com o autoaprendizado desligado, nada muda no código', async () => {
+  const { o } = setup({ repoClean: async () => true });
+  const chat = o.create(WORK);
+  verdict = { acao: 'claude_chat', tarefa: '', motivo: 'cotação' };
+  await o.send(chat.id, { text: 'quanto está o dólar hoje?', runId: 'l4' });
+  assert.equal(o.learnQueue, undefined);
+
+  const cfg = structuredClone(DEFAULT_CONFIG);
+  cfg.ollama.autoLearn = false;
+  const { o: o2 } = setup({ repoClean: async () => true, getConfig: () => cfg });
+  const c2 = o2.create(WORK);
+  verdict = { acao: 'claude_chat', tarefa: '', motivo: 'x' };
+  claudeAnswer = 'Ok.\n[[aprendizado: algo]]';
+  const msg = await o2.send(c2.id, { text: 'faz algo', runId: 'l5' });
+  const sys = claudeCalls[0].args[claudeCalls[0].args.indexOf('--append-system-prompt') + 1];
+  assert.doesNotMatch(sys, /aprendizado/);
+  assert.equal(msg.text, 'Ok.');
+  assert.equal(o2.learnQueue, undefined);
 });
