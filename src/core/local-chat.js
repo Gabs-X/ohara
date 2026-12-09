@@ -7,7 +7,8 @@ const path = require('path');
 const { TOOL_DEFS, runPcTool, guessTools, asksPcInfo } = require('./pc-tools');
 const { ollamaUrl, keepAlive } = require('./providers/ollama');
 const { BRIEF_PROMPT, parseBrief, briefInput } = require('./brief');
-const { ACTION_DEFS, ACTION_NAMES, actionToolsFor, requestAction, defaultCtx } = require('./pc-actions');
+const { ACTION_DEFS, ACTION_NAMES, actionToolsFor, requestAction, defaultCtx, prepareInstall } = require('./pc-actions');
+const { WEB_DEFS, PROJECT_DEFS, WEB_NAMES, PROJECT_NAMES, runWebTool, asksWeb, asksProjectInfo, guessWebTools } = require('./web-tools');
 
 const MAX_HISTORY_CHARS = 14_000; // ~4 mil tokens de histórico; cabe folgado nos 16 mil do contexto
 const MAX_MSG_CHARS = 2500;
@@ -36,23 +37,35 @@ const ACTIONS_NOTE = [
   'Ações livres (volume, mídia, print, copiar, lembrete, bloquear a tela, abrir arquivo, pasta ou configuração, buscar e ler arquivos, criar pasta, cancelar desligamento) rodam na hora: depois diga em uma frase o que fez, com o que a ferramenta devolveu.',
   'Ações arriscadas (fechar programa, mover, renomear, mandar para a Lixeira, limpar temporários, esvaziar a Lixeira, desligar, reiniciar, suspender, abrir um executável) só acontecem depois que ele confirmar: chame a ferramenta (ela registra o pedido) e diga em uma frase o que vai ser feito, pedindo para ele confirmar no botão ou respondendo "confirma". Nunca diga que já fez.',
   'Para arquivos, use primeiro buscar_arquivos para achar o caminho exato. Se achar mais de um que sirva, pergunte qual antes de mover, renomear ou apagar. Para fechar um programa sem saber o nome do processo, consulte "processos".',
+  'Para instalar ou atualizar um programa: chame buscar_programa e, na MESMA resposta, chame instalar_programa (ou atualizar_programas) com o id escolhido. Só assim aparece o botão Confirmar; nunca pergunte "confirmar?" sem ter chamado a ferramenta.',
   'Se a ferramenta devolver "erro", conte o motivo em uma frase. Nunca diga que fez algo que a ferramenta não confirmou com "feito".',
 ].join('\n');
 
-function systemPrompt(config, { project, actions = false } = {}) {
+// Com internet neste pedido: pesquisa e lê páginas sozinha, sem o Claude.
+const WEB_NOTE = (today) => [
+  `Neste pedido você tem INTERNET pelas ferramentas (hoje é ${today}): pesquisar_web, ler_pagina, cotacao, clima e feriados.`,
+  'Para qualquer informação atual ou que você não sabe com certeza (notícias, preços, cotações, leis, versões, resultados, pessoas e empresas públicas), pesquise antes de responder; não responda de memória.',
+  'Se os trechos da pesquisa não bastarem, leia a página mais confiável com ler_pagina. Responda com o que achou e cite a fonte (o nome do site) em poucas palavras no fim.',
+  'Só se mesmo pesquisando não der para responder com segurança, use [[consultar_claude: ...]].',
+].join('\n');
+const PROJECT_NOTE = 'Neste pedido você consulta os projetos dele (só leitura) com projeto_git: commits das últimas horas, branch atual, último commit e alterações não commitadas. Responda com os números que ela devolveu; para mudar código, isso fica com o Claude no Orca.';
+
+function systemPrompt(config, { project, actions = false, web = false, projects = false } = {}) {
   const mem = readMemory(config);
   return [
     'Você é a Ohara-AI, a IA local da Ohara, assistente pessoal do Gabriel rodando no PC dele (Windows 11). Responda sempre em português do Brasil, de forma direta.',
     'Você tem bom humor: é leve e às vezes solta uma piada curta, como uma amiga que manja muito. No máximo uma brincadeira por resposta, nunca quando ele estiver com problema sério ou pressa. Não faça referências a One Piece nem a animes.',
     'Seja assertiva: responda primeiro o que ele perguntou, tome posição quando ele pedir opinião, sem rodeios e sem pedir desculpas à toa.',
-    'Aqui no chat você conversa (responde, explica, escreve, resume, planeja) e CONSULTA o PC dele com ferramentas só de leitura: armazenamento, sistema (CPU, RAM, bateria), processos, navegadores, programas instalados, rede e pastas.',
+    'Aqui no chat você conversa (responde, explica, escreve, resume, planeja), CONSULTA o PC dele com ferramentas só de leitura (armazenamento, sistema, processos, navegadores, programas instalados, rede e pastas), pesquisa na internet, consulta os projetos dele (git) e faz ações no PC (incluindo instalar e atualizar programas pelo winget, com confirmação).',
     'Quando ele perguntar algo do PC (espaço em disco, memória, o que está aberto, que navegador tem, o que ocupa a pasta Downloads...), chame a ferramenta certa e responda com os números que ela devolveu, em GB e de forma curta. Nunca chute números do PC sem consultar.',
     actions
       ? ACTIONS_NOTE
-      : 'Neste pedido você NÃO altera nada: não apaga, não instala, não fecha programas, não roda comandos, não mexe em código e não navega na internet. Ações no PC (volume, print, lembrete, arquivos, fechar programa, limpar, desligar) a Ohara libera quando o pedido é sobre isso; o resto (instalar, código, sites) fica com o Claude no Orca. Se chegar um pedido assim, nunca diga que encaminhou, que vai fazer ou que fez: diga em uma frase que isso fica com o Claude e que basta ele pedir "manda pro Claude".',
+      : 'Neste pedido você NÃO altera nada: não apaga, não instala, não fecha programas, não roda comandos e não mexe em código. Ações no PC (volume, print, lembrete, arquivos, fechar programa, instalar programa, limpar, desligar) a Ohara libera quando o pedido é sobre isso; mudar código de projetos e usar sites logados (LinkedIn, Gmail...) fica com o Claude. Se chegar um pedido assim, nunca diga que encaminhou, que vai fazer ou que fez: diga em uma frase que isso fica com o Claude e que basta ele pedir "manda pro Claude".',
     'Se não souber algo ou não tiver certeza, diga isso em vez de inventar. Nunca invente fatos, links, números ou nomes de arquivos.',
     'Você não está sozinha: se for uma pergunta de fato, técnica ou de informação atual (não sobre a vida pessoal dele) que você não sabe responder com segurança, não chute nem devolva "não sei". Responda só [[consultar_claude: o que falta saber, em poucas palavras]] e nada mais: a Ohara pergunta ao Claude e ele vê a resposta dele.',
     config.selfRepo ? `Você pode melhorar a si mesma: o seu código está em ${config.selfRepo}. Quando um pedido esbarrar em algo que você ainda não sabe fazer (uma integração ou recurso que falta), explique em uma frase o que falta, ofereça-se para se alterar e, no fim da resposta, inclua exatamente uma linha: [[melhoria: o que mudar em você, em uma frase objetiva]]. Essa linha não aparece para ele; se ele aceitar, o Claude implementa no Orca. Só ofereça quando não der para resolver de outro jeito.` : '',
+    web ? WEB_NOTE(new Date().toLocaleDateString('pt-BR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })) : '',
+    projects ? PROJECT_NOTE : '',
     project ? `Projeto em foco nesta conversa: ${project}.` : '',
     mem ? `\nO que você já sabe sobre o Gabriel (memória):\n${mem}` : '',
   ].filter(Boolean).join('\n');
@@ -233,18 +246,19 @@ const DECIDE_PROMPT = [
   'Você é o roteador da Ohara-AI, a assistente local do Gabriel. Leia a conversa e a última mensagem dele e decida quem atende.',
   '"conversar": a Ohara-AI responde sozinha. Serve para conversa, dúvidas, explicações, opiniões, textos, resumos e planos que não exigem mexer em nada.',
   'Também é "conversar" CONSULTAR o PC: a Ohara-AI tem ferramentas de leitura para armazenamento/espaço em disco, CPU, memória RAM, bateria, processos abertos, navegadores instalados e abertos, programas instalados, rede/Wi-Fi e tamanho e conteúdo de pastas. Ex.: "quanto tenho de armazenamento?", "o que está pesando no PC?", "quais navegadores eu tenho?", "o que ocupa a pasta Downloads?".',
-  '"claude": precisa do Claude com ferramentas de escrita (se envolver um projeto ele abre no Orca; se não, faz no próprio chat). Serve para alterar código ou arquivos, apagar/instalar/fechar coisas, rodar comandos ou rotinas, pesquisas longas na web para uma tarefa, usar sites no navegador (LinkedIn, Gmail...) ou ler o conteúdo de arquivos de projetos.',
+  'Também é "conversar" o que ela resolve com as ferramentas próprias: PESQUISAR NA INTERNET e ler páginas (notícias, preços, cotação, clima, leis, versões, resultados de jogos, pessoas e empresas públicas), CONSULTAR PROJETOS pelo git (commits, branch, último commit) e AÇÕES NO PC (volume, arquivos, lembretes, fechar programa, instalar ou atualizar programa pelo winget, desligar).',
+  '"claude": precisa do Claude com ferramentas de escrita (se envolver um projeto ele abre no Orca; se não, faz no próprio chat). Serve para alterar código de projetos, rodar comandos ou rotinas que ela não tem como ação, pesquisas longas e profundas para montar algo grande, usar sites logados no navegador (LinkedIn, Gmail...) ou ler o conteúdo de arquivos de projetos.',
   'Também é "claude" quando ele confirma ou manda seguir uma tarefa dessas já combinada na conversa ("pode seguir", "faz", "sim", "manda bala"), pede para encaminhar ao Claude ou ao Orca, ou reclama que isso não foi feito.',
   'Quando ele claramente quer que algo seja FEITO, e não só explicado, escolha "claude".',
   'Pense antes de decidir: qual é a intenção real dele? Uma ORDEM ("corrige", "abre", "manda pro Claude") é diferente de uma PERGUNTA sobre se algo é possível ("tem como...?", "dá pra...?", "você consegue...?"): pergunta é "conversar" (ela explica e oferece fazer), mesmo que a frase tenha um verbo de ação.',
   'Mensagem sobre a própria Ohara (o que ela é, o que sabe fazer, se dá para ensinar ou adicionar coisas nela, como ela funciona) é "conversar". "Ohara" no começo da frase é ele chamando você pelo nome, não o projeto. Reclamação ou desabafo sobre ela também é "conversar" (reconheça o erro e ofereça a melhoria), a não ser que ele peça para abrir o Orca ou mandar ao Claude.',
   'Na dúvida se é para abrir o Orca, NÃO escolha "claude": abrir um projeto sem ele pedir atrapalha mais do que ajuda.',
   '"claude_chat": o Claude responde aqui mesmo no chat, sem abrir projeto. Gasta cota, então só use quando for NECESSÁRIO e o assunto NÃO for projeto, código ou arquivos (isso é sempre "claude"). Casos:',
-  '- precisa de informação atual ou da internet que o modelo local não tem (notícia, cotação, preço, lei ou versão recente, resultado de jogo, previsão do tempo);',
+  '- NÃO use "claude_chat" só porque precisa de internet: a Ohara-AI pesquisa sozinha. Só se ela já pesquisou nesta conversa e não conseguiu;',
   '- raciocínio difícil em que errar custa caro: análise jurídica, contas e finanças com vários passos, texto longo e formal (contrato, petição, e-mail delicado);',
   'Comparar coisas do dia a dia ou explicar diferenças conhecidas ("café arábica ou robusta", "qual navegador para programar", "diferença entre X e Y") é "conversar": o Claude demora bem mais para responder.',
   '- a Ohara-AI já errou ou não soube responder nesta conversa e ele reclamou, ou ele pediu uma resposta mais caprichada ou a opinião do Claude sem ser sobre projeto.',
-  'Conversa comum, dúvidas simples, explicações gerais, textos curtos, resumos e consultas do PC são "conversar", mesmo que o Claude fosse fazer melhor. Na dúvida entre "conversar" e "claude_chat", escolha "conversar": a Ohara-AI responde na hora e, se perceber que não sabe, ela mesma consulta o Claude. "claude_chat" é para quando já está claro que precisa dele (informação atual da internet, raciocínio difícil, texto formal longo).',
+  'Conversa comum, dúvidas simples, explicações gerais, textos curtos, resumos e consultas do PC são "conversar", mesmo que o Claude fosse fazer melhor. Na dúvida entre "conversar" e "claude_chat", escolha "conversar": a Ohara-AI responde na hora e, se perceber que não sabe, ela mesma consulta o Claude. "claude_chat" é para quando já está claro que precisa dele (raciocínio difícil, texto formal longo).',
   'Responda só com JSON: {"acao":"conversar", "claude" ou "claude_chat","tarefa":"se for claude: a tarefa completa e autossuficiente em 1 a 3 frases, com projeto, arquivos citados e o resultado que ele quer; senão vazio","motivo":"se for claude_chat: em poucas palavras, por que o modelo local não basta; senão vazio"}',
 ].join('\n');
 
@@ -298,7 +312,7 @@ async function briefLocal({ config, history, text, projects, hint, signal }) {
 
 const REVIEW_PROMPT = [
   'Você revisa a resposta que a Ohara-AI (assistente local do Gabriel) escreveu, antes de ele ver. Ache os problemas e reescreva.',
-  '1. Promessa de ação: a Ohara-AI conversa e só LÊ informações do PC pelas ferramentas (o que ela leu está em "Dados lidos do PC"); dizer que consultou ou verificou isso é correto. Ela não executa comandos, não altera nem apaga arquivos, não navega e não encaminha nada sozinha. Toda frase que diga ou dê a entender que ela fez, está fazendo ou vai fazer algo assim é problema, inclusive no plural ("vou ajustar", "vamos ajustar", "encaminhei", "já mudei"). Se o pedido exigir isso, a resposta é uma frase dizendo que fica com o Claude e que basta ele pedir "manda pro Claude". EXCEÇÃO, ações no PC pelas ferramentas: o que aparece em "Dados lidos do PC e ações feitas agora" com "feito" foi feito de verdade e a resposta deve dizer que fez; o que aparece com "aguardando_confirmacao" ainda NÃO foi feito, e a resposta deve dizer o que vai ser feito e pedir para ele confirmar (no botão ou respondendo "confirma"), nunca dizer que já fez.',
+  '1. Promessa de ação: a Ohara-AI conversa e só LÊ informações do PC, da internet e dos projetos pelas ferramentas (o que ela leu está em "Dados lidos do PC"); dizer que consultou, pesquisou ou verificou isso é correto. Ela não executa comandos, não altera nem apaga arquivos, não usa sites logados e não encaminha nada sozinha. Toda frase que diga ou dê a entender que ela fez, está fazendo ou vai fazer algo assim é problema, inclusive no plural ("vou ajustar", "vamos ajustar", "encaminhei", "já mudei"). Se o pedido exigir isso, a resposta é uma frase dizendo que fica com o Claude e que basta ele pedir "manda pro Claude". EXCEÇÃO, ações no PC pelas ferramentas: o que aparece em "Dados lidos do PC e ações feitas agora" com "feito" foi feito de verdade e a resposta deve dizer que fez; o que aparece com "aguardando_confirmacao" ainda NÃO foi feito, e a resposta deve dizer o que vai ser feito e pedir para ele confirmar (no botão ou respondendo "confirma"), nunca dizer que já fez.',
   '2. Invenção: fato pessoal do Gabriel (nomes, datas, preferências, projetos) que não está na conversa nem na memória é invenção; troque por "não sei" e peça para ele contar. O mesmo para números, caminhos, arquivos e links sem base, ou usados fora do sentido original. Números e nomes que aparecem em "Dados lidos do PC" têm base: confira se batem com a resposta e corrija se não baterem.',
   '3. Em cima do muro: se ele pediu opinião ou escolha, a resposta tem que escolher um lado logo na primeira frase e dar o motivo principal. "Depende" ou "escolha de acordo com suas necessidades" é problema.',
   '4. Enrolação: conselhos, avisos e frases genéricas que ele não pediu, e desculpas à toa.',
@@ -399,13 +413,27 @@ function liveGate(onDelta) {
  * @param {(chunk:string)=>void} [o.onDelta]
  * @param {(text:string)=>void} [o.onStep] etapa em andamento, para a tela
  */
-async function chatLocal({ config, history, text, project, signal, onDelta, onStep, actionCtx = null }) {
+async function chatLocal({ config, history, text, project, signal, onDelta, onStep, actionCtx = null, web: forceWeb = false }) {
   const o = config.ollama || {};
+  // Internet e projetos (só leitura): o que antes ia para o Claude, ela mesma pesquisa e consulta.
+  const webOn = o.tools !== false && o.web !== false;
+  const useWeb = webOn && (forceWeb || asksWeb(text));
+  const useProjects = o.tools !== false && !!config.workspaceRoot && asksProjectInfo(text);
+  const webPrefetch = useWeb ? guessWebTools(text) : [];
   // Pedido de ação no PC (volume, arquivos, fechar programa, desligar...): ela ganha as ferramentas de ação
   // deste assunto. As arriscadas não rodam: viram pedidos pendentes (pending) para ele confirmar.
   const actionNames = o.tools !== false && o.actions !== false ? actionToolsFor(text) : [];
-  const messages = [{ role: 'system', content: personalize(systemPrompt(config, { project, actions: actionNames.length > 0 }), config) }, ...buildHistory(history), { role: 'user', content: text }];
+  const messages = [{ role: 'system', content: personalize(systemPrompt(config, { project, actions: actionNames.length > 0, web: useWeb, projects: useProjects }), config) }, ...buildHistory(history), { role: 'user', content: text }];
   const pending = [];
+  // Instalar programa é um fluxo fixo: busca no winget e deixa a instalação esperando a confirmação, sem o modelo.
+  if (actionNames.includes('instalar_programa')) {
+    onStep?.('Ohara-AI: procurando o programa no winget');
+    const ready = await prepareInstall(text, defaultCtx(actionCtx || {})).catch(() => null);
+    if (ready) {
+      onDelta?.(ready.text);
+      return { provider: 'ollama', model: o.model, text: ready.text, tokens: { input: 0, cached: 0, output: 0, costUsd: 0 }, pending: ready.pending, done: [] };
+    }
+  }
   // Revisão: true = sempre, false = nunca, 'auto' (padrão) = só quando há risco (ver needsReview).
   const reviewMode = o.review === true || o.review === false ? o.review : 'auto';
   let draft = null;
@@ -413,13 +441,30 @@ async function chatLocal({ config, history, text, project, signal, onDelta, onSt
   // Ferramentas do PC só quando a pergunta é sobre o PC: a chamada com ferramentas não tem streaming
   // e leva as definições junto. Conversa comum vai direto, aparecendo na tela enquanto é escrita.
   const prefetch = pcToolsFor(text);
-  if (o.tools !== false && (prefetch || actionNames.length)) {
+  if (o.tools !== false && (prefetch || actionNames.length || useWeb || useProjects)) {
     const ctx = defaultCtx(actionCtx || {});
-    const defs = actionNames.length ? [...TOOL_DEFS, ...ACTION_DEFS.filter((d) => actionNames.includes(d.function.name))] : TOOL_DEFS;
-    const run = (name, args) => (ACTION_NAMES.has(name) ? (actionNames.includes(name) ? requestAction(name, args, { ctx, pending }) : { erro: 'essa ação não vale para este pedido' }) : runPcTool(name, args));
-    const label = (n) => (ACTION_NAMES.has(n) ? 'Ohara-AI: ' + n.replace(/_/g, ' ') : 'Ohara-AI: consultando o PC (' + n + ')');
+    const defs = [
+      ...TOOL_DEFS,
+      ...ACTION_DEFS.filter((d) => actionNames.includes(d.function.name)),
+      ...(useWeb ? WEB_DEFS : []),
+      ...(useProjects ? PROJECT_DEFS : []),
+    ];
+    const webOpts = { workspaceRoot: config.workspaceRoot, defaultCity: config.city || undefined };
+    const run = (name, args) => {
+      if (WEB_NAMES.has(name)) return useWeb ? runWebTool(name, args, webOpts) : { erro: 'sem internet neste pedido' };
+      if (PROJECT_NAMES.has(name)) return useProjects ? runWebTool(name, args, webOpts) : { erro: 'consulta de projeto não vale para este pedido' };
+      if (ACTION_NAMES.has(name)) return actionNames.includes(name) ? requestAction(name, args, { ctx, pending }) : { erro: 'essa ação não vale para este pedido' };
+      return runPcTool(name, args);
+    };
+    const label = (n) => {
+      if (n === 'pesquisar_web') return 'Ohara-AI: pesquisando na internet';
+      if (n === 'ler_pagina') return 'Ohara-AI: lendo a página';
+      if (n === 'cotacao' || n === 'clima' || n === 'feriados') return `Ohara-AI: consultando ${{ cotacao: 'a cotação', clima: 'o clima', feriados: 'os feriados' }[n]}`;
+      if (n === 'projeto_git') return 'Ohara-AI: consultando o projeto (git)';
+      return ACTION_NAMES.has(n) ? 'Ohara-AI: ' + n.replace(/_/g, ' ') : 'Ohara-AI: consultando o PC (' + n + ')';
+    };
     try {
-      draft = await draftWithTools({ config, messages, signal, onStep, prefetch: prefetch || [], defs, run, label });
+      draft = await draftWithTools({ config, messages, signal, onStep, prefetch: [...(prefetch || []), ...webPrefetch], defs, run, label });
       if (!draft.text) draft = null;
     } catch (e) {
       if (signal?.aborted || e.fatal) throw e;
@@ -440,7 +485,7 @@ async function chatLocal({ config, history, text, project, signal, onDelta, onSt
   // Ela mesma disse que não sabe: devolve sem mostrar nada, para a Ohara consultar o Claude.
   const tokensOf = (d) => ({ input: d.input || 0, cached: 0, output: d.output || 0, costUsd: 0 });
   const asked = String(draft.text || '').match(CONSULT_RE);
-  if (asked) return { provider: 'ollama', model: o.model, text: draft.text.replace(MARK_RE, '\n').trim(), consult: asked[1].trim() || 'a Ohara-AI não sabia', tokens: tokensOf(draft) };
+  if (asked) return { provider: 'ollama', model: o.model, text: draft.text.replace(MARK_RE, '\n').trim(), consult: asked[1].trim() || 'a Ohara-AI não sabia', webTried: useWeb, tokens: tokensOf(draft) };
   const pcData = (draft.used || []).map((u) => `- ${u.name}(${JSON.stringify(u.args)}): ${clip(u.content, 2500)}`).join('\n');
   let final = draft;
   // Blocos estruturados (WhatsApp, [[ignorar]]) não passam pela revisão: ela poderia estragar o formato.
@@ -477,7 +522,7 @@ async function chatLocal({ config, history, text, project, signal, onDelta, onSt
       });
       const j = JSON.parse(r.text);
       if (j.consultar === true) {
-        return { provider: 'ollama', model: o.model, text: body, consult: 'a revisão viu que a resposta não sabia', tokens: { input: draft.input + r.input, cached: 0, output: draft.output + r.output, costUsd: 0 } };
+        return { provider: 'ollama', model: o.model, text: body, consult: 'a revisão viu que a resposta não sabia', webTried: useWeb, tokens: { input: draft.input + r.input, cached: 0, output: draft.output + r.output, costUsd: 0 } };
       }
       const fixed = String(j.resposta || '').replace(MARK_RE, '\n').trim();
       if (fixed) final = { text: [fixed, offer && j.melhoria === true ? offer : ''].filter(Boolean).join('\n'), input: draft.input + r.input, output: draft.output + r.output };

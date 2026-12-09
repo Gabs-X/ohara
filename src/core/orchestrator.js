@@ -13,6 +13,7 @@ const { sendToOrca } = require('../integrations/orca');
 const path = require('path');
 const { listRepos } = require('./system');
 const { asksPcInfo } = require('./pc-tools');
+const { asksProjectInfo } = require('./web-tools');
 const { asksPcAction, defaultCtx, runPending, replyToPending, toPending, askLine } = require('./pc-actions');
 const { wantsWhatsApp, extractDrafts, parseSendReply } = require('../integrations/whatsapp');
 const { parseQuickAction, runQuickAction } = require('./quick-actions');
@@ -78,8 +79,8 @@ const CLAUDE_AGENT_NOTE = (config) => [
 // Se uma mudança no código da Ohara permitir isso, ele marca e a Ohara se altera em segundo plano.
 const LEARN_NOTE = (config) => [
   'Depois de atender, avalie com honestidade: a Ohara-AI (o modelo local dela, um qwen2.5:14b no Ollama) poderia ter resolvido este pedido sozinha, sem você?',
-  'Ela já conversa, lê informações do PC (disco, memória, processos, programas, rede, pastas), faz ações no PC (volume, print, abrir/fechar programas, arquivos, lembretes) e ações rápidas (abrir app ou site, pesquisar no Google).',
-  `O código dela fica em ${config.selfRepo}: ferramentas de leitura em src/core/pc-tools.js, ações no PC em src/core/pc-actions.js, ações rápidas em src/core/quick-actions.js, roteamento em src/core/router.js e src/core/orchestrator.js, prompts do modelo local em src/core/local-chat.js.`,
+  'Ela já conversa, lê informações do PC (disco, memória, processos, programas, rede, pastas), pesquisa na internet e lê páginas, consulta cotação, clima e feriados, consulta os projetos pelo git (commits, branch), faz ações no PC (volume, print, abrir/fechar programas, arquivos, lembretes, instalar/atualizar programas pelo winget) e ações rápidas (abrir app ou site).',
+  `O código dela fica em ${config.selfRepo}: ferramentas de leitura em src/core/pc-tools.js, internet e projetos em src/core/web-tools.js, ações no PC em src/core/pc-actions.js, ações rápidas em src/core/quick-actions.js, roteamento em src/core/router.js e src/core/orchestrator.js, prompts do modelo local em src/core/local-chat.js.`,
   'Se uma mudança concreta nesse código fizesse a Ohara-AI resolver sozinha da próxima vez (uma ferramenta nova, uma ação nova, um ajuste no roteamento ou no prompt), coloque no fim da resposta exatamente uma linha:',
   '[[aprendizado: a mudança no código da Ohara, em uma frase objetiva]]',
   'Não coloque a linha quando o pedido realmente precisa do Claude (informação atual da internet, raciocínio difícil, texto longo e caprichado, navegação em sites) ou quando a mudança seria vaga. Essa linha não aparece para ele.',
@@ -350,8 +351,12 @@ class Orchestrator {
     // Só consulta o PC (espaço, memória, navegadores instalados...): a Ohara-AI lê sozinha, sem o Claude.
     // Ação no PC (volume, print, arquivos, fechar programa, limpar, desligar...): a Ohara-AI faz sozinha,
     // com confirmação para o que é arriscado. Projeto e código continuam com o Claude.
-    const pcAction = config.ollama?.tools !== false && config.ollama?.actions !== false && asksPcAction(text);
-    const pcInfo = pcAction || (config.ollama?.tools !== false && asksPcInfo(text));
+    const tools = config.ollama?.tools !== false;
+    const pcAction = tools && config.ollama?.actions !== false && asksPcAction(text);
+    // Pergunta sobre o andamento de um projeto (commits, branch) e pesquisa na internet: a Ohara-AI faz sozinha.
+    const projectInfo = tools && asksProjectInfo(text);
+    const webSearch = tools && config.ollama?.web !== false && base.category === 'pesquisa' && !needsBrowser(text);
+    const pcInfo = pcAction || projectInfo || webSearch || (tools && asksPcInfo(text));
     // Pergunta ("tem como...?", "dá pra...?") não é ordem: quem decide é a Ohara-AI, não o verbo solto.
     const question = QUESTION_RE.test(normalize(text));
     const toAgent = !pcInfo && ((AGENT_CATEGORIES.has(base.category) && ((ACTION_RE.test(normalize(text)) && !question) || continued)) || (config.claude?.chrome !== false && needsBrowser(text)));
@@ -361,11 +366,15 @@ class Orchestrator {
       ...(base.reasons || []),
       toAgent
         ? project ? 'exige ferramentas e envolve projeto: o Claude assume no Orca' : 'exige ferramentas, mas não é projeto: o Claude faz aqui no chat'
-        : pcAction ? 'ação no PC: a Ohara-AI faz sozinha (o arriscado pede confirmação)' : pcInfo ? 'consulta do PC: a Ohara-AI lê sozinha' : 'conversa: modelo local',
+        : pcAction ? 'ação no PC: a Ohara-AI faz sozinha (o arriscado pede confirmação)'
+          : projectInfo ? 'consulta de projeto (git): a Ohara-AI lê sozinha'
+            : webSearch ? 'pesquisa na internet: a Ohara-AI pesquisa sozinha'
+              : pcInfo ? 'consulta do PC: a Ohara-AI lê sozinha' : 'conversa: modelo local',
     ];
     if (toAgent && project) return { ...base, provider: 'orca', model: 'Claude no Orca', tier: undefined, effort: undefined, reasons };
     if (toAgent) return { ...base, ...this.#chatAgent(config), reasons };
-    return { ...base, provider: 'ollama', model: config.ollama?.model || 'local', tier: undefined, effort: undefined, reasons };
+    // selfServe: ela resolve com as próprias ferramentas; nem pergunta ao roteador local se é para o Claude.
+    return { ...base, provider: 'ollama', model: config.ollama?.model || 'local', tier: undefined, effort: undefined, reasons, ...(pcInfo ? { selfServe: true } : {}) };
   }
 
   // Claude fazendo a tarefa no próprio chat (com comandos, arquivos e Chrome), sem abrir o Orca.
@@ -373,11 +382,10 @@ class Orchestrator {
     return { provider: 'claude', model: config.claude.models.equilibrado, tier: 'equilibrado', effort: 'medium', agent: true };
   }
 
-  // O pedido envolve um projeto? Projeto citado, pedido de código, "abre o Orca", conversa já ligada
+  // O pedido envolve um projeto? Projeto citado, "abre o Orca" ou "repositório", conversa já ligada
   // a um projeto (aberto no Orca ou pasta da conversa dentro de um repositório).
   #involvesProject(chat, base, text, handoff) {
     if (base?.project) return true;
-    if (base?.category === 'codigo' || base?.category === 'codigo_complexo') return true;
     const plain = normalize(text);
     if (/\b(orca|repositorio|repo)\b/.test(plain)) return true;
     if (!chat) return false;
@@ -464,7 +472,7 @@ class Orchestrator {
     if (decision.provider === 'ollama' && !improvement && !answered && !images.length && (!override || override === 'auto')) {
       const explicit = isHandoff(normalize(text));
       // Mensagem de WhatsApp tem fluxo próprio (rascunho + confirmação) no chat local.
-      const skip = config.ollama?.decide === false || isSmallTalk(normalize(text)) || (!!this.whatsappWeb && wantsWhatsApp(text)) || (config.ollama?.tools !== false && (asksPcInfo(text) || asksPcAction(text)));
+      const skip = config.ollama?.decide === false || isSmallTalk(normalize(text)) || (!!this.whatsappWeb && wantsWhatsApp(text)) || (!explicit && decision.selfServe) || (config.ollama?.tools !== false && (asksPcInfo(text) || asksPcAction(text)));
       // Limite curto: com o Ollama lento ou travado, o pedido ficava até 3 min invisível e sem como cancelar.
       const verdict = skip ? null : await decideLocal({ config, history: chat.messages, text, signal: AbortSignal.timeout(15_000) }).catch(() => null);
       if (explicit || verdict?.acao === 'claude') {
@@ -597,7 +605,31 @@ class Orchestrator {
           onStep: (t) => onEvent({ kind: 'tool', text: t }),
           actionCtx: this.#actionCtx(),
         });
-        // A Ohara-AI não sabia: em vez de chutar ou devolver "não sei", pergunta ao Claude sozinha.
+        // A Ohara-AI não sabia: antes de gastar cota, ela mesma pesquisa na internet e tenta de novo.
+        if (result?.consult && !result.webTried && config.ollama?.tools !== false && config.ollama?.web !== false) {
+          onEvent({ kind: 'tool', text: `Ohara-AI não sabia (${clip(result.consult, 80)}): pesquisando na internet antes de chamar o Claude` });
+          const retry = await chatLocal({
+            config,
+            history: chat.messages.slice(0, userIndex),
+            text,
+            project: cwd ? path.basename(cwd) : null,
+            signal: ac.signal,
+            onDelta: (t) => onEvent({ kind: 'delta', text: t }),
+            onStep: (t) => onEvent({ kind: 'tool', text: t }),
+            actionCtx: this.#actionCtx(),
+            web: true,
+          }).catch((e) => {
+            if (ac.signal.aborted) throw e;
+            return null;
+          });
+          if (retry && !retry.consult && retry.text) {
+            result = retry;
+            decision.reasons = [...(decision.reasons || []), 'a Ohara-AI não sabia, pesquisou na internet e respondeu sozinha (sem o Claude)'];
+          } else if (retry?.consult) {
+            result = { ...retry, webTried: true };
+          }
+        }
+        // Nem pesquisando ela soube: em vez de chutar ou devolver "não sei", pergunta ao Claude sozinha.
         if (result?.consult) result = await this.#consultClaude({ chat, config, text, userIndex, decision, signal: ac.signal, onEvent, source, local: result });
       }
     } catch (err) {

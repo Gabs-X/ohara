@@ -20,7 +20,7 @@ stub('core/local-chat', {
     if (opts.signal) opts.signal.addEventListener('abort', () => call.finish?.());
     await new Promise((resolve) => { call.finish = resolve; });
     if (opts.signal?.aborted) throw new Error('abortado');
-    return { provider: 'ollama', model: 'qwen-teste', text: call.answer ?? `resposta: ${opts.text}`, consult: call.consult, pending: call.pending, tokens: {} };
+    return { provider: 'ollama', model: 'qwen-teste', text: call.answer ?? `resposta: ${opts.text}`, consult: call.consult, webTried: call.webTried, pending: call.pending, tokens: {} };
   },
   // Briefing da tarefa do Orca: por padrão null (pedido como veio); o teste troca.
   briefLocal: async (opts) => {
@@ -448,7 +448,7 @@ test('Ohara-AI chama o Claude no chat quando o modelo local não basta (sem proj
   const { o, usage } = setup();
   const chat = o.create(WORK);
   verdict = { acao: 'claude_chat', tarefa: '', motivo: 'precisa da cotação de hoje' };
-  const msg = await o.send(chat.id, { text: 'quanto está o dólar hoje?', runId: 'cc1' });
+  const msg = await o.send(chat.id, { text: 'analisa os riscos dessa cláusula de multa rescisória', runId: 'cc1' });
   assert.equal(msg.provider, 'claude');
   assert.equal(msg.text, 'resposta do Claude');
   assert.equal(localCalls.length, 0);
@@ -459,7 +459,7 @@ test('Ohara-AI chama o Claude no chat quando o modelo local não basta (sem proj
   assert.ok(args.includes('--no-session-persistence'));
   assert.ok(!args.includes('--add-dir') && !args.includes('--chrome'));
   assert.equal(claudeCalls[0].cwd, os.tmpdir());
-  assert.match(claudeCalls[0].prompt, /quanto está o dólar hoje\?$/);
+  assert.match(claudeCalls[0].prompt, /analisa os riscos dessa cláusula de multa rescisória$/);
   assert.ok(msg.route.reasons.some((r) => /chamou o Claude no chat: precisa da cotação/.test(r)));
   assert.equal(usage.recorded.length, 1, 'gasto do Claude entra no uso');
 });
@@ -508,7 +508,40 @@ test('"ohara, tem como eu te ensinar...?" é conversa: não vira o projeto da Oh
   assert.equal(orcaCalls.length, 0);
 });
 
-test('a Ohara-AI não sabia ([[consultar_claude]]): pergunta ao Claude sozinha e mostra a resposta dele', async () => {
+test('a Ohara-AI não sabia: primeiro pesquisa na internet sozinha e, se resolver, o Claude nem é chamado', async () => {
+  const { o } = setup();
+  const chat = o.create(WORK);
+  const p = o.send(chat.id, { text: 'qual a diferença entre o HTTP/3 e o QUIC?', runId: 'k0' });
+  await tick();
+  localCalls[0].consult = 'detalhe técnico que não sei';
+  localCalls[0].answer = '';
+  localCalls[0].finish();
+  await tick();
+  assert.equal(localCalls.length, 2, 'tentou de novo, com internet');
+  assert.equal(localCalls[1].opts.web, true);
+  localCalls[1].answer = 'O QUIC é o transporte; o HTTP/3 roda em cima dele. (fonte: Wikipédia)';
+  localCalls[1].finish();
+  const msg = await p;
+  assert.equal(claudeCalls.length, 0);
+  assert.equal(msg.provider, 'ollama');
+  assert.match(msg.text, /QUIC é o transporte/);
+  assert.ok(msg.route.reasons.some((r) => /pesquisou na internet e respondeu sozinha/.test(r)));
+});
+
+test('a Ohara-AI já tinha pesquisado e não sabia: não repete, pergunta ao Claude', async () => {
+  const { o } = setup();
+  const chat = o.create(WORK);
+  const p = o.send(chat.id, { text: 'qual a diferença entre o HTTP/3 e o QUIC?', runId: 'k1b' });
+  await tick();
+  Object.assign(localCalls[0], { consult: 'não achei', answer: '', webTried: true });
+  localCalls[0].finish();
+  const msg = await p;
+  assert.equal(localCalls.length, 1);
+  assert.equal(claudeCalls.length, 1);
+  assert.equal(msg.provider, 'claude');
+});
+
+test('a Ohara-AI não sabia nem pesquisando: pergunta ao Claude sozinha e mostra a resposta dele', async () => {
   const { o } = setup();
   const chat = o.create(WORK);
   const p = o.send(chat.id, { text: 'qual a diferença entre o HTTP/3 e o QUIC?', runId: 'k1' });
@@ -516,6 +549,10 @@ test('a Ohara-AI não sabia ([[consultar_claude]]): pergunta ao Claude sozinha e
   localCalls[0].consult = 'detalhe técnico que não sei';
   localCalls[0].answer = '';
   localCalls[0].finish();
+  await tick();
+  localCalls[1].consult = 'ainda não sei';
+  localCalls[1].answer = '';
+  localCalls[1].finish();
   const msg = await p;
   assert.equal(claudeCalls.length, 1);
   assert.equal(msg.text, 'resposta do Claude');
@@ -530,8 +567,7 @@ test('não sabia e o Claude falhou: fica a resposta honesta do modelo local, sem
   const chat = o.create(WORK);
   const p = o.send(chat.id, { text: 'qual a diferença entre o HTTP/3 e o QUIC?', runId: 'k2' });
   await tick();
-  localCalls[0].consult = 'não sei';
-  localCalls[0].answer = '';
+  Object.assign(localCalls[0], { consult: 'não sei', answer: '', webTried: true });
   localCalls[0].finish();
   const msg = await p;
   assert.equal(msg.provider, 'ollama');
@@ -704,13 +740,51 @@ test('mensagem comum com uma ação pendente segue para a IA normalmente', async
 
 // ---- Autoaprendizado: o que precisou do Claude vira capacidade da Ohara-AI ----
 
-test('pedido de comando sem projeto ("instala o VLC") é feito pelo Claude no chat, sem Orca', async () => {
+test('"instala o VLC" fica com a Ohara-AI (winget, com confirmação): sem Claude e sem Orca', async () => {
   const { o } = setup();
   const chat = o.create(WORK);
-  const msg = await o.send(chat.id, { text: 'instala o VLC pra mim', runId: 'ag1' });
+  const p = o.send(chat.id, { text: 'instala o VLC pra mim', runId: 'ag1' });
+  await tick();
+  assert.equal(localCalls.length, 1);
+  localCalls[0].finish();
+  const msg = await p;
+  assert.equal(msg.provider, 'ollama');
+  assert.equal(claudeCalls.length + orcaCalls.length, 0);
+});
+
+test('comando sem projeto que ela não tem como ação ("roda um script") vai para o Claude no chat, sem Orca', async () => {
+  const { o } = setup();
+  const chat = o.create(WORK);
+  const msg = await o.send(chat.id, { text: 'executa o powershell e ativa o modo de desempenho máximo', runId: 'ag2' });
   assert.equal(msg.provider, 'claude');
   assert.equal(orcaCalls.length, 0);
   assert.match(claudeCalls[0].args[claudeCalls[0].args.indexOf('--tools') + 1], /Bash/);
+});
+
+test('pergunta sobre commits de um projeto: a Ohara-AI consulta o git sozinha, sem abrir o Orca', async () => {
+  const { o } = setup();
+  const chat = o.create(WORK);
+  const p = o.send(chat.id, { text: 'quantos commits foram feitos no projeto Imlaw nas ultimas 24 horas', runId: 'git1' });
+  await tick();
+  assert.equal(localCalls.length, 1);
+  assert.equal(decideCalls.length, 0, 'nem pergunta ao roteador');
+  localCalls[0].finish();
+  const msg = await p;
+  assert.equal(msg.provider, 'ollama');
+  assert.equal(orcaCalls.length, 0);
+  assert.ok(msg.route.reasons.some((r) => /consulta de projeto/.test(r)));
+});
+
+test('pesquisa na internet sem site logado fica com a Ohara-AI', async () => {
+  const { o } = setup();
+  const chat = o.create(WORK);
+  const p = o.send(chat.id, { text: 'pesquisa as notícias de hoje sobre a selic', runId: 'web1' });
+  await tick();
+  assert.equal(localCalls.length, 1);
+  localCalls[0].finish();
+  const msg = await p;
+  assert.equal(msg.provider, 'ollama');
+  assert.equal(claudeCalls.length + orcaCalls.length, 0);
 });
 
 test('sempre que usa o Claude, ele avalia se a Ohara-AI daria conta; com [[aprendizado]] a Ohara se altera sozinha', async () => {
@@ -719,7 +793,7 @@ test('sempre que usa o Claude, ele avalia se a Ohara-AI daria conta; com [[apren
   const chat = o.create(WORK);
   verdict = { acao: 'claude_chat', tarefa: '', motivo: 'não sei' };
   claudeAnswer = 'Seu IP local é 192.168.0.10.\n[[aprendizado: criar ferramenta de leitura do IP local em pc-tools]]';
-  const msg = await o.send(chat.id, { text: 'quanto rende a poupança hoje?', runId: 'l1' });
+  const msg = await o.send(chat.id, { text: 'resume a lei do inquilinato pra mim', runId: 'l1' });
   const sys = claudeCalls[0].args[claudeCalls[0].args.indexOf('--append-system-prompt') + 1];
   assert.match(sys, /poderia ter resolvido este pedido sozinha/);
   assert.equal(msg.text, 'Seu IP local é 192.168.0.10.', 'a marcação não aparece');
@@ -727,7 +801,7 @@ test('sempre que usa o Claude, ele avalia se a Ohara-AI daria conta; com [[apren
   assert.equal(claudeCalls.length, 2, 'segunda chamada: o Claude ajustando o código da Ohara');
   assert.equal(claudeCalls[1].cwd, DEFAULT_CONFIG.selfRepo);
   assert.match(claudeCalls[1].prompt, /criar ferramenta de leitura do IP local/);
-  assert.match(claudeCalls[1].prompt, /quanto rende a poupança hoje\?/);
+  assert.match(claudeCalls[1].prompt, /resume a lei do inquilinato pra mim/);
   assert.match(claudeCalls[1].prompt, /npm test/);
   assert.match(claudeCalls[1].prompt, /Não dê push/);
   assert.equal(msg.selfLearn.status, 'aprendido');
@@ -754,7 +828,7 @@ test('sem [[aprendizado]] (precisava mesmo do Claude) ou com o autoaprendizado d
   const { o } = setup({ repoClean: async () => true });
   const chat = o.create(WORK);
   verdict = { acao: 'claude_chat', tarefa: '', motivo: 'cotação' };
-  await o.send(chat.id, { text: 'quanto está o dólar hoje?', runId: 'l4' });
+  await o.send(chat.id, { text: 'analisa os riscos dessa cláusula de multa rescisória', runId: 'l4' });
   assert.equal(o.learnQueue, undefined);
 
   const cfg = structuredClone(DEFAULT_CONFIG);

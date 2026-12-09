@@ -309,7 +309,49 @@ Get-ChildItem -LiteralPath $t -Force -ErrorAction SilentlyContinue | Where-Objec
     }
     throw new Error('ação de energia inválida (desligar, reiniciar, suspender, hibernar ou cancelar)');
   },
+
+  // Programas pelo winget (gerenciador oficial do Windows). Buscar é livre; instalar e atualizar pedem confirmação.
+  async buscar_programa({ nome } = {}, ctx) {
+    const q = cleanPackage(nome);
+    const out = await ctx.exec('winget', ['search', q, '--accept-source-agreements', '--disable-interactivity'], { timeout: 60_000 });
+    const found = parseWinget(out).slice(0, 8);
+    if (!found.length) return { encontrados: [], aviso: `nada encontrado no winget para "${q}"` };
+    return { encontrados: found, proximo_passo: 'se o pedido é instalar ou atualizar: escolha o id mais adequado (prefira o oficial, da origem winget) e chame AGORA instalar_programa (ou atualizar_programas) com ele; nada é instalado antes de ele confirmar' };
+  },
+  async instalar_programa({ id } = {}, ctx) {
+    const pkg = cleanPackage(id);
+    await ctx.exec('winget', ['install', '--id', pkg, '--exact', '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity'], { timeout: 15 * 60_000 });
+    return { feito: `instalei ${pkg}` };
+  },
+  async atualizar_programas({ id } = {}, ctx) {
+    const args = id ? ['upgrade', '--id', cleanPackage(id), '--exact'] : ['upgrade', '--all'];
+    await ctx.exec('winget', [...args, '--silent', '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity'], { timeout: 30 * 60_000 });
+    return { feito: id ? `atualizei ${cleanPackage(id)}` : 'atualizei os programas que tinham versão nova' };
+  },
 };
+
+// Nome/id de pacote do winget: só letras, números, ponto, hífen, mais, sublinhado e espaço.
+function cleanPackage(input) {
+  const s = String(input || '').trim();
+  if (!s) throw new Error('faltou o nome do programa');
+  if (!/^[\w.+\- ]{2,80}$/.test(s)) throw new Error(`nome de programa inválido: ${s}`);
+  return s;
+}
+
+// Tabela do "winget search" → [{ nome, id, versao }].
+function parseWinget(out) {
+  const lines = String(out || '').split(/\r?\n/).map((l) => l.replace(/^.*\r/, ''));
+  const head = lines.findIndex((l) => /\bId\b/i.test(l) && /\bVers/i.test(l));
+  if (head < 0) return [];
+  const h = lines[head];
+  const idAt = h.search(/\bId\b/i);
+  const verAt = h.search(/\bVers/i);
+  const srcAt = h.search(/\b(Corresp|Match|Origem|Source)/i);
+  return lines.slice(head + 2)
+    .filter((l) => l.trim() && !/^-+$/.test(l.trim()))
+    .map((l) => ({ nome: l.slice(0, idAt).trim(), id: l.slice(idAt, verAt).trim(), versao: l.slice(verAt, srcAt > verAt ? srcAt : undefined).trim().split(/\s+/)[0] }))
+    .filter((r) => r.id && !/\s/.test(r.id));
+}
 
 // Caminho absoluto, com os apelidos ("downloads\\nota.pdf", "área de trabalho"). Relativo é sempre a partir
 // da pasta do usuário (nunca da pasta onde o app está rodando).
@@ -326,7 +368,7 @@ function resolvePlain(input, home = os.homedir()) {
 
 // ---------- Risco ----------
 
-const CONFIRM = new Set(['mover', 'renomear', 'lixeira', 'fechar_programa', 'limpar_temporarios', 'esvaziar_lixeira', 'energia']);
+const CONFIRM = new Set(['mover', 'renomear', 'lixeira', 'fechar_programa', 'limpar_temporarios', 'esvaziar_lixeira', 'energia', 'instalar_programa', 'atualizar_programas']);
 /** "livre" (roda na hora) ou "confirmar" (vira pedido pendente). */
 function riskOf(name, args = {}) {
   if (name === 'energia' && args?.acao === 'cancelar') return 'livre';
@@ -346,6 +388,8 @@ function summarize(name, a = {}) {
     case 'esvaziar_lixeira': return 'Esvaziar a Lixeira (não dá para desfazer)';
     case 'energia': return { desligar: 'Desligar', reiniciar: 'Reiniciar', suspender: 'Suspender', hibernar: 'Hibernar' }[a.acao] ? `${{ desligar: 'Desligar', reiniciar: 'Reiniciar', suspender: 'Suspender', hibernar: 'Hibernar' }[a.acao]} o PC${['desligar', 'reiniciar'].includes(a.acao) ? ` em ${Math.max(1, Math.round(Number(a.minutos) || 1))} min` : ''}` : `Energia: ${f(a.acao)}`;
     case 'abrir': return `Abrir o executável ${f(a.caminho)}`;
+    case 'instalar_programa': return `Instalar ${f(a.id)} pelo winget`;
+    case 'atualizar_programas': return a.id ? `Atualizar ${f(a.id)} pelo winget` : 'Atualizar todos os programas que têm versão nova (winget)';
     default: return `${name} ${JSON.stringify(a)}`;
   }
 }
@@ -358,6 +402,8 @@ function precheck(name, a = {}, home = os.homedir()) {
   }
   if (name === 'renomear' || name === 'lixeira') guardPath(a.caminho, { home });
   if (name === 'fechar_programa') cleanProcName(a.nome);
+  if (name === 'instalar_programa') cleanPackage(a.id);
+  if (name === 'atualizar_programas' && a.id) cleanPackage(a.id);
   if (name === 'energia' && !['desligar', 'reiniciar', 'suspender', 'hibernar'].includes(a.acao)) throw new Error('ação de energia inválida');
 }
 
@@ -365,7 +411,7 @@ function defaultCtx(extra = {}) {
   return {
     home: os.homedir(),
     ps: psJson,
-    exec: (file, args) => run(file, args),
+    exec: (file, args, opts) => run(file, args, opts),
     open: (uri) => new Promise((resolve, reject) => {
       // ms-settings: e afins abrem pelo explorer, sem shell.
       const c = spawn('explorer.exe', [uri], { windowsHide: true, detached: true, stdio: 'ignore' });
@@ -504,6 +550,9 @@ const ACTION_DEFS = [
   { name: 'limpar_temporarios', description: 'Apaga arquivos temporários do Windows com mais de 1 dia, para liberar espaço. Pede confirmação dele.', parameters: obj() },
   { name: 'esvaziar_lixeira', description: 'Esvazia a Lixeira (não dá para desfazer). Pede confirmação dele.', parameters: obj() },
   { name: 'energia', description: 'Desligar ou reiniciar o PC (com contagem em minutos, padrão 1), suspender, hibernar, ou cancelar um desligamento agendado. Cancelar roda na hora; o resto pede confirmação dele.', parameters: obj({ acao: str('desligar, reiniciar, suspender, hibernar ou cancelar', { enum: ['desligar', 'reiniciar', 'suspender', 'hibernar', 'cancelar'] }), minutos: { type: 'number', description: 'para desligar/reiniciar: daqui a quantos minutos' } }, ['acao']) },
+  { name: 'buscar_programa', description: 'Procura um programa no winget (gerenciador de programas do Windows) e devolve nome, id e versão. Use antes de instalar para achar o id exato.', parameters: obj({ nome: str('nome do programa, ex.: "vlc", "7zip", "spotify"') }, ['nome']) },
+  { name: 'instalar_programa', description: 'Instala um programa pelo winget, com o id exato achado por buscar_programa (ex.: "VideoLAN.VLC"). Pede confirmação dele.', parameters: obj({ id: str('id exato do winget') }, ['id']) },
+  { name: 'atualizar_programas', description: 'Atualiza programas pelo winget: um só (id) ou, sem id, todos os que têm versão nova. Pede confirmação dele.', parameters: obj({ id: str('opcional: id exato do winget') }) },
 ].map((f) => ({ type: 'function', function: f })); // formato de "tools" do Ollama, como as de leitura
 const ACTION_NAMES = new Set(ACTION_DEFS.map((d) => d.function.name));
 
@@ -539,6 +588,8 @@ const GROUPS = [
   [/\b(liberar? espaco|libera espaco)\b/, ['limpar_temporarios', 'esvaziar_lixeira']],
   [new RegExp(`\\b(deslig\\w*|reinici\\w*|suspend\\w*|hibern\\w*|dormir)\\b.*\\b${PC_NOUN}`), ['energia']],
   [/\bcancel\w* (o )?(desligamento|reinicio)\b/, ['energia']],
+  [/\b(instal(a|e|ar|ando|em)|baix[ae]\w* e instal\w*)\b/, ['buscar_programa', 'instalar_programa']],
+  [/\b(atualiz\w*|upgrade)\b.*\b(programas?|apps?|aplicativos?|tudo|softwares?|winget)\b/, ['buscar_programa', 'atualizar_programas']],
 ];
 
 /** Ferramentas de ação que este pedido pode usar ([] = não é ação no PC). */
@@ -550,6 +601,50 @@ function actionToolsFor(text) {
   return [...out];
 }
 const asksPcAction = (text) => actionToolsFor(text).length > 0;
+
+// "instala o VLC", "baixa e instala o 7zip pra mim" → "vlc" / "7zip". Sem nome claro → null (o modelo cuida).
+function installTarget(text) {
+  const t = norm(text);
+  if (CODE_RE.test(t)) return null;
+  const m = /\b(?:instal(?:a|e|ar)|baix[ae]\w* e instal\w*)\s+(?:(?:o|a|os|as|um|uma|pra mim|para mim)\s+)*(?:programa\s+|app\s+|aplicativo\s+)?([a-z0-9][a-z0-9.+\- ]{0,40}?)\s*(?:\b(?:pra|para) mim\b|\bno (?:pc|computador|notebook)\b|\bpor favor\b|\bai\b|[?.!,]|$)/.exec(t);
+  const name = m && m[1].trim();
+  if (!name || name.split(' ').length > 4 || /^(isso|ele|ela|tudo|isto|esse|essa)$/.test(name)) return null;
+  return name;
+}
+
+// Melhor pacote para o nome: do winget (id com ponto; os da loja são só código), nome parecido, o primeiro da lista.
+function pickPackage(found = [], name = '') {
+  const flat = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const q = flat(name);
+  const winget = found.filter((f) => f.id.includes('.'));
+  return winget.find((f) => flat(f.nome) === q || flat(f.id.split('.').pop()) === q)
+    || winget.find((f) => flat(f.nome).includes(q) || flat(f.id).includes(q))
+    || winget[0] || null;
+}
+
+/**
+ * Pedido de instalação resolvido sem o modelo: busca no winget e deixa a instalação esperando a confirmação.
+ * @returns {Promise<{text:string, pending:object[]}|null>} null = não deu (o modelo tenta)
+ */
+async function prepareInstall(text, ctx = defaultCtx()) {
+  const name = installTarget(text);
+  if (!name) return null;
+  const r = await executeAction('buscar_programa', { nome: name }, ctx);
+  const pkg = pickPackage(r.encontrados || [], name);
+  if (!pkg) return r.erro ? null : { text: `Não achei "${name}" no winget, o instalador de programas do Windows. Confere o nome?`, pending: [] };
+  const pending = [];
+  const req = await requestAction('instalar_programa', { id: pkg.id }, { ctx, pending });
+  if (req.erro) return null;
+  const q = name.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const others = (r.encontrados || []).filter((f) => f.id !== pkg.id && f.id.includes('.') && (f.nome + f.id).toLowerCase().replace(/[^a-z0-9]/g, '').includes(q)).slice(0, 2);
+  return {
+    text: [
+      `Achei o **${pkg.nome}** (\`${pkg.id}\`, versão ${pkg.versao}) no winget. Confirme no botão ou responda "confirma" que eu instalo.`,
+      others.length ? `Se era outro: ${others.map((f) => `${f.nome} (\`${f.id}\`)`).join(', ')}.` : '',
+    ].filter(Boolean).join('\n'),
+    pending,
+  };
+}
 
 module.exports = {
   parseActionReply,
@@ -572,4 +667,9 @@ module.exports = {
   defaultCtx,
   IMPLS,
   SETTINGS,
+  parseWinget,
+  cleanPackage,
+  installTarget,
+  pickPackage,
+  prepareInstall,
 };
