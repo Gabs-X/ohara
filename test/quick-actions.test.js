@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const { parseQuickAction, matchStartApp, googleUrl } = require('../src/core/quick-actions');
+const { parseQuickAction, runQuickAction, matchStartApp, googleUrl } = require('../src/core/quick-actions');
 
 test('reconhece pedidos de abrir app ou site', () => {
   assert.deepEqual(parseQuickAction('abre o Spotify'), { type: 'open', target: 'spotify' });
@@ -48,4 +48,53 @@ test('monta a URL de busca do Google', () => {
 
 test('aceita "abriu", como o Whisper às vezes transcreve "abre"', () => {
   assert.deepEqual(parseQuickAction('abriu o Spotify.'), { type: 'open', target: 'spotify' });
+});
+
+test('navegador: pesquisa no Google quando o navegador é dito', () => {
+  assert.deepEqual(parseQuickAction('abre o navegador e pesquisa receita de bolo'), { type: 'google', query: 'receita de bolo' });
+  assert.deepEqual(parseQuickAction('no chrome, pesquisa preço da PS5'), { type: 'google', query: 'preço da PS5' });
+  assert.deepEqual(parseQuickAction('pesquisa Copa do Mundo no navegador'), { type: 'google', query: 'Copa do Mundo' });
+  assert.equal(parseQuickAction('pesquisa a taxa selic'), null, 'sem navegador dito: a Ohara-AI pesquisa e responde no chat');
+});
+
+test('navegador: busca dentro de sites', () => {
+  assert.deepEqual(parseQuickAction('pesquisa lofi no youtube'), { type: 'search', site: 'youtube', query: 'lofi' });
+  assert.deepEqual(parseQuickAction('toca Legião Urbana no YouTube'), { type: 'search', site: 'youtube', query: 'Legião Urbana' });
+  assert.deepEqual(parseQuickAction('procura no mercado livre fone bluetooth'), { type: 'search', site: 'mercado livre', query: 'fone bluetooth' });
+  assert.deepEqual(parseQuickAction('abre o youtube e pesquisa tutorial de excel'), { type: 'search', site: 'youtube', query: 'tutorial de excel' });
+  assert.deepEqual(parseQuickAction('abre o google maps e procura padaria perto de mim'), { type: 'search', site: 'google maps', query: 'padaria perto de mim' });
+});
+
+test('navegador: endereços, sites conhecidos e site pelo nome', () => {
+  assert.deepEqual(parseQuickAction('entra no g1.globo.com'), { type: 'url', url: 'https://g1.globo.com' });
+  assert.deepEqual(parseQuickAction('abre https://GitHub.com/Foo/Bar'), { type: 'url', url: 'https://GitHub.com/Foo/Bar' });
+  assert.deepEqual(parseQuickAction('vai no gmail'), { type: 'open', target: 'gmail' });
+  assert.deepEqual(parseQuickAction('abre o gmail no chrome'), { type: 'open', target: 'gmail' });
+  assert.deepEqual(parseQuickAction('abre o site do youtube'), { type: 'open', target: 'youtube' });
+  assert.deepEqual(parseQuickAction('acessa o site da Caixa'), { type: 'site', name: 'Caixa' });
+  assert.deepEqual(parseQuickAction('abre uma aba nova no chrome'), { type: 'url', url: 'https://www.google.com' });
+  assert.notEqual(parseQuickAction('abre o relatorio.pdf')?.type, 'url', 'arquivo não é endereço');
+});
+
+test('navegador: tarefa de vários passos, vagas e site logado seguem para a IA', () => {
+  for (const t of [
+    'abre o linkedin no chrome e procura vagas',
+    'pesquisa vagas de react no linkedin',
+    'pesquisa notebook na amazon e me diz o mais barato',
+    'preenche o projeto no meu perfil do LinkedIn',
+    'vai chover amanhã?',
+    'abre o site da caixa e baixa meu extrato',
+  ]) assert.equal(parseQuickAction(t), null, t);
+});
+
+test('site pelo nome: abre o primeiro resultado oficial; sem resultado, a busca no Google', async () => {
+  const opened = [];
+  const openExternal = async (u) => opened.push(u);
+  const search = async () => ({ resultados: [{ url: 'https://pt.wikipedia.org/wiki/Caixa' }, { url: 'https://www.caixa.gov.br/' }] });
+  const r = await runQuickAction({ type: 'site', name: 'Caixa' }, { openExternal, search });
+  assert.equal(opened[0], 'https://www.caixa.gov.br/');
+  assert.equal(r.text, 'Abrindo o site de Caixa (caixa.gov.br).');
+  const r2 = await runQuickAction({ type: 'site', name: 'Caixa' }, { openExternal, search: async () => ({ resultados: [] }) });
+  assert.match(opened[1], /^https:\/\/www\.google\.com\/search/);
+  assert.match(r2.text, /abri a busca no Google/);
 });

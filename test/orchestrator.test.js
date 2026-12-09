@@ -197,6 +197,20 @@ test('ação local responde sem chamar modelo nem Orca', async () => {
   assert.deepEqual(opened, ['https://www.google.com/search?q=receita%20de%20bolo']);
 });
 
+test('navegador: abrir e pesquisar em sites fica na ação local, sem Claude nem Ohara-AI', async () => {
+  const opened = [];
+  const { o } = setup({ openExternal: async (u) => opened.push(u) });
+  const chat = o.create(WORK);
+  const a = await o.send(chat.id, { text: 'abre o navegador e pesquisa receita de bolo', runId: 'nv1' });
+  const b = await o.send(chat.id, { text: 'pesquisa lofi no youtube', runId: 'nv2' });
+  const c = await o.send(chat.id, { text: 'entra no g1.globo.com', runId: 'nv3' });
+  assert.equal(localCalls.length + orcaCalls.length + claudeCalls.length, 0);
+  assert.equal(a.provider, 'local');
+  assert.equal(b.route.label, 'Pesquisa no YouTube');
+  assert.deepEqual(opened, ['https://www.google.com/search?q=receita%20de%20bolo', 'https://www.youtube.com/results?search_query=lofi', 'https://g1.globo.com']);
+  assert.equal(c.text, 'Abrindo g1.globo.com.');
+});
+
 test('oferece se alterar e, com o "sim", o Claude implementa no repositório da Ohara pelo Orca', async () => {
   const { o } = setup();
   const chat = o.create(WORK);

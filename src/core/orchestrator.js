@@ -13,10 +13,10 @@ const { sendToOrca } = require('../integrations/orca');
 const path = require('path');
 const { listRepos } = require('./system');
 const { asksPcInfo } = require('./pc-tools');
-const { asksProjectInfo } = require('./web-tools');
+const { asksProjectInfo, runWebTool } = require('./web-tools');
 const { asksPcAction, defaultCtx, runPending, replyToPending, toPending, askLine } = require('./pc-actions');
 const { wantsWhatsApp, extractDrafts, parseSendReply } = require('../integrations/whatsapp');
-const { parseQuickAction, runQuickAction } = require('./quick-actions');
+const { parseQuickAction, runQuickAction, quickLabel } = require('./quick-actions');
 const { wantsBrowser, needsBrowser, chromeNote, chromeIssueNote, findChrome, CODEX_BROWSER_NOTE } = require('../integrations/chrome');
 
 const WHATSAPP_NOTE = [
@@ -79,7 +79,7 @@ const CLAUDE_AGENT_NOTE = (config) => [
 // Se uma mudança no código da Ohara permitir isso, ele marca e a Ohara se altera em segundo plano.
 const LEARN_NOTE = (config) => [
   'Depois de atender, avalie com honestidade: a Ohara-AI (o modelo local dela, um qwen2.5:14b no Ollama) poderia ter resolvido este pedido sozinha, sem você?',
-  'Ela já conversa, lê informações do PC (disco, memória, processos, programas, rede, pastas), pesquisa na internet e lê páginas, consulta cotação, clima e feriados, consulta os projetos pelo git (commits, branch), faz ações no PC (volume, print, abrir/fechar programas, arquivos, lembretes, instalar/atualizar programas pelo winget) e ações rápidas (abrir app ou site).',
+  'Ela já conversa, lê informações do PC (disco, memória, processos, programas, rede, pastas), pesquisa na internet e lê páginas, consulta cotação, clima e feriados, consulta os projetos pelo git (commits, branch), faz ações no PC (volume, print, abrir/fechar programas, arquivos, lembretes, instalar/atualizar programas pelo winget) e ações rápidas no navegador sem IA (abrir app, site ou endereço; pesquisar no Google, YouTube, Mercado Livre, Amazon, Maps...).',
   `O código dela fica em ${config.selfRepo}: ferramentas de leitura em src/core/pc-tools.js, internet e projetos em src/core/web-tools.js, ações no PC em src/core/pc-actions.js, ações rápidas em src/core/quick-actions.js, roteamento em src/core/router.js e src/core/orchestrator.js, prompts do modelo local em src/core/local-chat.js.`,
   'Se uma mudança concreta nesse código fizesse a Ohara-AI resolver sozinha da próxima vez (uma ferramenta nova, uma ação nova, um ajuste no roteamento ou no prompt), coloque no fim da resposta exatamente uma linha:',
   '[[aprendizado: a mudança no código da Ohara, em uma frase objetiva]]',
@@ -406,7 +406,7 @@ class Orchestrator {
   preview(prompt, { hasImage, override, chatId }) {
     const action = !hasImage && (!override || override === 'auto') ? parseQuickAction(prompt) : null;
     if (action) {
-      return { provider: 'local', model: 'ação local', category: 'local', label: action.type === 'google' ? 'Pesquisa no Google' : 'Abrir app/site', reasons: ['resolvido na hora, sem IA (se não achar o app, vai para a IA)'] };
+      return { provider: 'local', model: 'ação local', category: 'local', label: quickLabel(action), reasons: ['resolvido na hora, sem IA (se não achar o app, vai para a IA)'] };
     }
     return this.#route(chatId ? this.get(chatId) : null, prompt, { hasImage, override });
   }
@@ -456,7 +456,7 @@ class Orchestrator {
     // Ela perguntou qual conta do Claude usar e ele respondeu: segue com o pedido guardado.
     const answered = this.#answeredAccount(chat, text);
 
-    // "abre o Spotify", "pesquisa no Google X": resolve na hora, sem IA e sem gastar cota.
+    // "abre o Spotify", "pesquisa no Google X", "pesquisa X no youtube", "entra no g1.com.br": resolve na hora, sem IA e sem gastar cota.
     if (this.openExternal && !images.length && !answered && (!override || override === 'auto')) {
       const local = await this.#tryQuickAction(chat, text, clientRunId, source);
       if (local) return local;
@@ -1013,14 +1013,16 @@ class Orchestrator {
     if (!action) return null;
     let done;
     try {
-      done = await runQuickAction(action, { openExternal: this.openExternal });
+      // Site sem endereço conhecido ("abre o site da Caixa"): acha o oficial pela pesquisa, sem IA.
+      const search = this.getConfig().ollama?.web !== false ? (q) => runWebTool('pesquisar_web', { consulta: q }) : null;
+      done = await runQuickAction(action, { openExternal: this.openExternal, search });
     } catch {
       done = null;
     }
     if (!done) return null; // não achou o app: a IA tenta
 
     const runId = clientRunId || crypto.randomUUID();
-    const route = { provider: 'local', model: 'ação local', category: 'local', label: action.type === 'google' ? 'Pesquisa no Google' : 'Abrir app/site', reasons: ['resolvido na hora, sem IA'] };
+    const route = { provider: 'local', model: 'ação local', category: 'local', label: quickLabel(action), reasons: ['resolvido na hora, sem IA'] };
     chat.messages.push({ role: 'user', text, images: [], at: Date.now() });
     if (chat.title === 'Nova conversa') chat.title = clip(text.replace(/\s+/g, ' '), 48);
     const assistant = { id: runId, role: 'assistant', text: done.text, provider: 'local', model: 'ação local', route, tools: [], at: Date.now() };
